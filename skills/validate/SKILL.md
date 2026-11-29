@@ -4,6 +4,7 @@ description: Fast, deterministic drift check on a repo that has a code graph. It
 allowed-tools:
   - Read
   - Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
+  - Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
 ---
 
 # validate — deterministic drift check (advisory)
@@ -67,6 +68,9 @@ the same JSON:
 uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" query kg_stats
 uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" query kg_validate
 ```
+
+If `uv` is not on `PATH`, run the same arguments with `python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py"`
+instead of `uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py"`.
 
 Arguments go in one JSON object after the tool name, with the MCP parameter names:
 `query kg_validate '{"limit": 200}'`.

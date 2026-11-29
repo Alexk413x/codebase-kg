@@ -22,6 +22,7 @@ allowed-tools:
   - Grep
   - Glob
   - Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
+  - Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
 ---
 
 # query — find code through the graph, confirm it in the source
@@ -58,6 +59,9 @@ allows the search and says so once per session. The message names the fix:
 `uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" server start`. Run it,
 then reconnect the server from `/mcp` or start a new session. Until then, `kg_*` MCP calls fail,
 but `kg_cli.py query` calls still run.
+
+If `uv` is not on `PATH`, run the same arguments with `python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py"`
+instead of `uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py"`.
 
 ## Workflow
 

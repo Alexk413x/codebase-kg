@@ -53,7 +53,8 @@ their server through its stdio listener.
 
 Name the server `codebase-kg`. A call to a tool of that server earns search credit.
 A server named `<plugin>_codebase-kg` works too. Another server name earns none.
-`python` must resolve to Python 3.9 or later.
+`python` must resolve to Python 3.9 or later. On Linux and WSL, where a default install has only
+`python3`, use `python3` in the command. The hook commands in `hooks.json` already try `python3`.
 
 ## Hooks
 

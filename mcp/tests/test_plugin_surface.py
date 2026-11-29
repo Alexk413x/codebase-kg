@@ -50,6 +50,7 @@ def cli_only_tools() -> set[str]:
 
 
 CLI_RUNNER = 'Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)'
+CLI_RUNNER_NO_UV = 'Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)'
 
 
 def frontmatter(path: Path) -> dict[str, object]:
@@ -259,6 +260,17 @@ def test_a_skill_that_runs_the_cli_pre_approves_exactly_that_command(skill: Path
     if RUNNER not in body or frontmatter(skill).get("disable-model-invocation"):
         pytest.skip("this skill runs no CLI on its own")
     assert f"Bash({RUNNER} *)" in allowed_entries(skill)
+
+
+@pytest.mark.parametrize("skill", SKILLS, ids=lambda p: p.parent.name)
+def test_a_skill_that_allows_the_uv_runner_also_allows_it_without_uv(skill: Path) -> None:
+    """A host with Python and no `uv` runs the same runner as `python3 -I -S`."""
+    allowed = allowed_entries(skill)
+    if CLI_RUNNER not in allowed:
+        pytest.skip("this skill does not run the CLI")
+    assert CLI_RUNNER_NO_UV in allowed
+    body = skill.read_text(encoding="utf-8")
+    assert "python3 -I -S" in body.split("---", 2)[2], "the skill does not say when to use the fallback"
 
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda p: p.parent.name)

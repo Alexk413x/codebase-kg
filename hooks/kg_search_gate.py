@@ -395,7 +395,7 @@ def _session_cwd(data: dict[str, object], proj: Path) -> Path:
     """Where the call runs: Codex's per-call `workdir`, else the session `cwd`."""
     tool_input = _tool_input(data)
     base = data.get("cwd")
-    base_dir = Path(base) if isinstance(base, str) and base.strip() else proj
+    base_dir = as_local_path(base) if isinstance(base, str) and base.strip() else proj
     for raw in (tool_input.get("workdir"), base):
         if isinstance(raw, str) and raw.strip():
             cwd = as_local_path(raw).expanduser()

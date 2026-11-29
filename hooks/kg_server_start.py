@@ -13,7 +13,7 @@ session ends and nothing has to unregister one.
 
 It always exits 0 and prints one line only when something is wrong: the port
 belongs to another program, a codebase-kg holds it that this user's state files do not name
-(one in WSL answers on Windows too), the server did not come up in time, or this is a development
+(one in WSL answers on Windows too, and one on Windows answers in WSL in mirrored networking mode), the server did not come up in time, or this is a development
 copy (not a release, not installed by a client) and another build holds the port. Stdlib only.
 """
 
@@ -28,6 +28,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _config import in_wsl
 from _shim_loader import load_shim
 
 WAIT = 8.0
@@ -70,6 +71,36 @@ def _held(port: int, mine: dict[str, Any], theirs: dict[str, Any]) -> str | None
     )
 
 
+def unverified_message(port: int, system: str | None = None, wsl: bool | None = None) -> str:
+    """The line for a codebase-kg server on the port that this session cannot use.
+
+    Windows and WSL 2 can reach each other's loopback ports. Windows reaches a server in WSL in the
+    default NAT mode and in mirrored mode. WSL reaches a server on Windows in mirrored mode only
+    (`networkingMode=mirrored` in `.wslconfig`).
+    """
+    system = sys.platform if system is None else system
+    wsl = in_wsl(system) if wsl is None else wsl
+    if wsl:
+        where = (
+            "It most likely runs on Windows: with networkingMode=mirrored in .wslconfig, WSL 2 "
+            "shares the Windows loopback, so a server started on Windows also answers in WSL."
+        )
+    elif system == "win32":
+        where = (
+            "It most likely runs in WSL 2: WSL forwards its localhost ports to Windows in the default "
+            "NAT mode and shares them in mirrored mode, so a server started in WSL also answers on Windows."
+        )
+    else:
+        where = "It runs as another user, or on another system that shares this loopback, such as WSL 2 and Windows."
+    return (
+        f"codebase-kg: port {port} holds a codebase-kg server that this session cannot use, so the "
+        f"codebase-kg tools are unavailable. {where} Its token and its paths belong to the other system. "
+        f"To fix it, stop that server (run kg_cli.py server stop on the system that runs it), or give "
+        f"one of the two systems another port: set the plugin's server_port option, or CODEBASE_KG_PORT, "
+        f"to a free port."
+    )
+
+
 def ensure_server(shim: Any, wait: float = WAIT, spawn: Callable[[str], object] | None = None) -> str | None:
     """Start the server, with `spawn` or `shim.spawn_server_detached`, if it is needed. Returns the line to print, or None."""
     port = shim.http_port()
@@ -81,12 +112,7 @@ def ensure_server(shim: Any, wait: float = WAIT, spawn: Callable[[str], object] 
             f"are unavailable. Set the plugin's server_port option to a free port."
         )
     if kind == UNVERIFIED:
-        return (
-            f"codebase-kg: port {port} holds a codebase-kg server that this session cannot use, so the "
-            f"codebase-kg tools are unavailable. That server runs on another system or as another user: "
-            f"WSL 2 shares its localhost ports with Windows, so a server started in WSL also answers on "
-            f"Windows. Set the plugin's server_port option to another port on one of the two."
-        )
+        return unverified_message(port)
     if kind == shim.OURS and not shim.replaces(mine, theirs):
         return _held(port, mine, theirs)
     build = mine["build"]

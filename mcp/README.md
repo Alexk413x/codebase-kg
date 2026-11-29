@@ -77,6 +77,8 @@ uv run --no-project --quiet "$kg" build .kg-export.json -o knowledge/code_graph.
 rm .kg-export.json                                                        # a snapshot, not a source
 ```
 
+Without `uv`, run `python3 -I -S "$kg" <args>`: the runner imports only the standard library.
+
 `migrate` stops when its output file exists. Pass `--force` to overwrite it, or `-o` to write elsewhere.
 `upgrade` brings an older graph to the current schema in place; it refuses a graph from a newer schema.
 

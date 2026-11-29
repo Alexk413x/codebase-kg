@@ -4,8 +4,8 @@
     "preToolUse": [
       {
         "type": "command",
-        "exec": "python",
-        "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/kg_copilot.py", "pre"],
+        "bash": "s=\"${CLAUDE_PLUGIN_ROOT}/hooks/kg_copilot.py\"; [ -f \"$s\" ] || exit 0; for c in python3 python; do if \"$c\" -c pass </dev/null >/dev/null 2>&1; then exec \"$c\" -I -S \"$s\" pre; fi; done; echo \"codebase-kg: no working Python interpreter (tried python3, python)\" >&2; exit 0",
+        "powershell": "$ErrorActionPreference = 'SilentlyContinue'; $r = \"${CLAUDE_PLUGIN_ROOT}\"; if (-not $r) { $r = $env:CLAUDE_PLUGIN_ROOT }; $s = Join-Path $r 'hooks/kg_copilot.py'; if (-not (Test-Path -LiteralPath $s)) { exit 0 }; foreach ($c in @(@('py', '-3'), @('python3'), @('python'))) { $exe = $c[0]; $pre = @($c | Select-Object -Skip 1); $global:LASTEXITCODE = 1; & $exe @pre -c pass *> $null; if ($LASTEXITCODE -eq 0) { & $exe @pre -I -S $s pre; exit $LASTEXITCODE } }; [Console]::Error.WriteLine('codebase-kg: no working Python interpreter (tried py -3, python3, python)'); exit 0",
         "timeoutSec": 20
       }
     ]

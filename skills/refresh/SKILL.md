@@ -34,6 +34,7 @@ allowed-tools:
   - Edit
   - Bash(rm .kg-export.json)
   - Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
+  - Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
 ---
 
 # refresh — re-derive the graph against current source
@@ -41,13 +42,16 @@ allowed-tools:
 Update `knowledge/code_graph.db` so it mirrors the code as it is **now**. Every refresh updates
 *all* affected **nodes** — add new, edit changed, remove deleted — plus edges.
 
-> **Run the graph CLIs through the Bash tool with the plugin's runner.** It needs only `uv` on
-> `PATH`, works from any repo, and builds no environment. The same runner takes `build`,
-> `export`, `migrate` and `upgrade`:
+> **Run the graph CLIs through the Bash tool with the plugin's runner.** It works from any repo and
+> builds no environment. The same runner takes `build`, `export`, `migrate` and `upgrade`:
 >
 > ```sh
 > uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" export -o .kg-export.json
 > ```
+>
+> If `uv` is not on `PATH`, run the same arguments through Python instead:
+> `python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" <args>`. The runner imports only the
+> standard library, so Python 3.9 or later is enough. Use `python` where there is no `python3`.
 
 ## Two ways to write, and how to choose
 

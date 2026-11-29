@@ -45,7 +45,8 @@ restructuring, a whole refresh's worth of nodes, or anything where reading the J
 building it is the point.
 
 ```sh
-# The stdlib runner beside the MCP launcher works from any repo; it needs only uv.
+# The stdlib runner beside the MCP launcher works from any repo. It runs with uv, or without it
+# as `python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" <args>`.
 uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" export -o .kg-export.json
 uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" build .kg-export.json -o knowledge/code_graph.db
 rm .kg-export.json                                   # a snapshot, not a source

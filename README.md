@@ -55,13 +55,45 @@ Keep a project and the tools that work on it on the same system. A project on a 
 (`/mnt/c/...`) opened from WSL is slower than either system alone, because every file operation
 crosses between the two.
 
-To use the plugin on Windows and in WSL on one machine, give the two different ports. WSL 2
-shares its localhost ports with Windows, so a server that starts in WSL also answers on Windows
-at the same port. A Windows session cannot use that server: it has no access to the server's
-token and the server cannot open Windows paths. The session prints one line that says so, and
-the codebase-kg tools stay off in it. Set the plugin setting `server_port` to a port that no other
-program uses, such as 47921, on one of the two systems. A server that starts on Windows first is
-not reachable from WSL, so the two then run side by side.
+#### Prerequisites in WSL
+
+- `python3`, version 3.9 or later. The hooks and the launchers import only the standard library.
+- `uv` is optional. The skills call `kg_cli.py` through `uv run`. Without `uv`, they run
+  `python3 -I -S "<plugin>/mcp/launch/kg_cli.py" <args>` instead. The graph diff driver that
+  `/codebase-kg:setup` writes starts through `uvx`, so graph diffs need `uv`.
+
+#### One repo used from both sides
+
+A repo on a Windows drive can run under Windows and under WSL (`/mnt/c/...`). The two systems share
+the repo's `.git/config`, so `core.hooksPath` and the diff driver apply on both. The hooks map
+`C:\...` and `C:/...` to `/mnt/c/...` in WSL, and `/mnt/c/...` to `C:\...` on Windows. The textconv
+value that `/codebase-kg:setup` writes is a tag-pinned `uvx` command, so it works on both sides. A
+textconv that names a plugin folder by path, which only a `KG_TEXTCONV` override writes, belongs to
+the system that wrote it. The other system checks it only when it can open that path, and never
+reports it as missing.
+
+#### One server port for both systems
+
+Windows and WSL 2 compete for the server port (default 47821). A session cannot use a server that
+runs on the other system: it has no access to the server's token, and the server cannot open the
+other system's paths. When that happens, the session prints one line that says so, and the
+codebase-kg tools stay off in it. What each session sees depends on the WSL networking mode:
+
+- A server that starts in WSL answers on Windows in both modes. A Windows session then prints the
+  message.
+- A server that starts on Windows answers in WSL only with `networkingMode=mirrored`. A WSL session
+  then prints the message. In the default NAT mode, WSL does not see that server, starts its own,
+  and the two run side by side.
+
+Fix a message about an unusable server in one of two ways:
+
+- Stop the other system's server. On the system that started it, run
+  `kg_cli.py server stop`.
+- Set the plugin setting `server_port` to a port that no other program uses, such as 47921, on one
+  of the two systems. The environment variable `CODEBASE_KG_PORT` overrides the setting.
+
+Mirrored mode is set with `networkingMode=mirrored` in the `[wsl2]` section of
+`%UserProfile%\.wslconfig`.
 
 A session on Windows outside WSL prints one line that names this section, once per machine. A
 session in WSL with the project on a Windows drive prints one line, once per project. Both appear
@@ -224,7 +256,7 @@ in about 0.2 s and holds about 25 MB while idle.
   `.codex/config.toml` when you work on the plugin itself.
 - **Port.** The plugin setting `server_port` (default 47821) moves it. When another program holds
   the port, the hook prints one line naming the setting. It prints the same kind of line when a
-  codebase-kg server holds the port that this session cannot use, such as one that runs in WSL
+  codebase-kg server holds the port that this session cannot use, such as one that runs on the other side of a Windows and WSL pair
   (see Windows: use WSL 2). A release or an installed copy of a higher
   version takes the port from an older server; at the same version the running server stays. A
   development copy (a checkout, a worktree, a scratch copy) never takes the port from another copy:

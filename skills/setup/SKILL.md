@@ -4,6 +4,7 @@ description: Wires codebase-kg into the current repo in one pass. It installs pr
 argument-hint: "[repo path | empty = current repo]"
 allowed-tools:
   - Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
+  - Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
 ---
 
 # /codebase-kg:setup
@@ -303,6 +304,10 @@ above this `SKILL.md`. Run:
 ```sh
 uv run --no-project --quiet "<plugin root>/mcp/launch/kg_cli.py" codex-config
 ```
+
+If `uv` is not on `PATH`, run the same arguments with `python3 -I -S "<plugin root>/mcp/launch/kg_cli.py"`
+instead of `uv run --no-project --quiet "<plugin root>/mcp/launch/kg_cli.py"`. This applies to every
+`kg_cli.py` call in this skill.
 
 Show the output to the user and tell them to paste it into `~/.codex/config.toml`. Do not edit that
 file yourself. The path holds the plugin version. The user pastes the table once: after a plugin
