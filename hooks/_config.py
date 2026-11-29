@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import sqlite3
 import sys
@@ -62,8 +63,8 @@ def project_dir(cwd: str | None) -> Path:
     """
     env = os.environ.get("CLAUDE_PROJECT_DIR")
     if env:
-        return Path(env).resolve()
-    start = Path(cwd or ".").resolve()
+        return as_local_path(env).resolve()
+    start = as_local_path(cwd or ".").resolve()
     for folder in (start, *start.parents):
         if (folder / str(DEFAULTS["graph_path"])).is_file() or (
             folder / ".claude" / "codebase-kg.local.md"
@@ -227,12 +228,55 @@ def load_config(proj: Path) -> dict[str, object]:
     return cfg
 
 
-def as_local_path(raw: str) -> Path:
-    """`/c/Users/...` is how Git Bash writes `C:/Users/...`."""
-    m = re.match(r"^/([A-Za-z])/(.*)$", raw)
-    if sys.platform == "win32" and m:
-        return Path(f"{m.group(1)}:/{m.group(2)}")
+_GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])/(.*)$")
+_WSL_MOUNT = re.compile(r"^/mnt/([A-Za-z])(?:/(.*))?$")
+_WINDOWS_DRIVE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+def in_wsl(
+    system: str | None = None, env: Mapping[str, str] | None = None, release: str | None = None
+) -> bool:
+    system = sys.platform if system is None else system
+    env = os.environ if env is None else env
+    release = platform.release() if release is None else release
+    return system == "linux" and (bool(env.get("WSL_DISTRO_NAME")) or "microsoft" in release.lower())
+
+
+def as_local_path(raw: str, system: str | None = None, wsl: bool | None = None) -> Path:
+    """`raw` as a path this system can open.
+
+    Git Bash writes `C:/Users/...` as `/c/Users/...`. Windows and WSL share drives, so a path
+    the other side wrote is mapped: `/mnt/c/...` to `C:/...` on Windows, `C:\\...` or `C:/...` to
+    `/mnt/c/...` in WSL. `system` and `wsl` default to the running platform.
+    """
+    system = sys.platform if system is None else system
+    if system == "win32":
+        m = _GIT_BASH_DRIVE.match(raw)
+        if m:
+            return Path(f"{m.group(1)}:/{m.group(2)}")
+        m = _WSL_MOUNT.match(raw)
+        if m:
+            return Path(f"{m.group(1).upper()}:/{m.group(2) or ''}")
+    elif in_wsl(system) if wsl is None else wsl:
+        m = _WINDOWS_DRIVE.match(raw)
+        if m:
+            rest = m.group(2).replace("\\", "/")
+            return Path(f"/mnt/{m.group(1).lower()}/{rest}")
     return Path(raw)
+
+
+def on_other_side(raw: str, system: str | None = None, wsl: bool | None = None) -> bool:
+    """True when `raw` is a path the other side of a Windows and WSL pair wrote.
+
+    A Windows drive path in WSL, or a Linux path on Windows, can name a real file that this
+    system cannot open, so a caller must not report it as missing. Plain Linux and macOS have
+    no other side.
+    """
+    system = sys.platform if system is None else system
+    if system == "win32":
+        mapped = _GIT_BASH_DRIVE.match(raw) or _WSL_MOUNT.match(raw)
+        return raw.startswith("/") and not raw.startswith("//") and not mapped
+    return bool(in_wsl(system) if wsl is None else wsl) and bool(_WINDOWS_DRIVE.match(raw))
 
 
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")

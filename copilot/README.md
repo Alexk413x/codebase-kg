@@ -5,9 +5,18 @@ The Claude Code and Codex manifests, hooks, and HTTP setup remain unchanged.
 
 ## Load the plugin
 
-Install Python 3.9 or later. For plugin loading, `python` must resolve to that
-interpreter on `PATH`, including on Windows. The MCP and hook commands execute
-Python directly. They do not execute a `.cmd` file or depend on a POSIX shell.
+Install Python 3.9 or later. The plugin's hook file picks the interpreter itself, so
+`python` does not need to be on `PATH`:
+
+- On macOS, Linux and WSL, Copilot runs the `bash` field. It tries `python3`, then `python`.
+- On Windows, Copilot runs the `powershell` field. It tries `py -3`, then `python3`, then
+  `python`. Each candidate must run, so a Microsoft Store stub does not stop the hook.
+
+A host with no working Python allows every tool call. The Copilot hook schema has no per-OS
+`exec` field, and `exec` cannot share an entry with `bash` or `powershell`, so the shipped file
+uses the two per-OS fields. The `mcp` and `hooks` printers below write `exec` with the absolute
+path of the interpreter that runs them. The MCP command runs Python directly and does not depend
+on a `.cmd` file.
 
 First generate the repository's MCP configuration as described below. Then,
 from that repository, load a local checkout or unpacked release:

@@ -11,6 +11,7 @@ allowed-tools:
   - Write
   - Edit
   - Bash(uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
+  - Bash(python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" *)
 ---
 
 # build — bootstrap a code graph from source
@@ -34,13 +35,16 @@ graph instead. That instruction does not apply here — a bootstrap re-derives f
 and the graph you are about to replace is not the authority. Run the denied search again: a repeat
 of a denied search always passes. Subagents are informed rather than denied.
 
-> **Run the graph CLIs through the Bash tool with the plugin's runner.** It needs only `uv` on
-> `PATH`, works from any repo, and builds no environment. The same runner takes `build`,
-> `export`, `migrate` and `upgrade`:
+> **Run the graph CLIs through the Bash tool with the plugin's runner.** It works from any repo and
+> builds no environment. The same runner takes `build`, `export`, `migrate` and `upgrade`:
 >
 > ```sh
 > uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" export -o .kg-export.json
 > ```
+>
+> If `uv` is not on `PATH`, run the same arguments through Python instead:
+> `python3 -I -S "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" <args>`. The runner imports only the
+> standard library, so Python 3.9 or later is enough. Use `python` where there is no `python3`.
 
 ## How the graph is written
 

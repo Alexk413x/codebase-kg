@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import re
 import subprocess
 import sys
@@ -54,7 +53,9 @@ from _config import (
     as_local_path,
     find_graph,
     graph_meta,
+    in_wsl,
     load_config,
+    on_other_side,
     project_dir,
     read_state,
     skip_kg,
@@ -168,7 +169,7 @@ def stale_pin(textconv: str, running: str) -> str | None:
             return f"pins codebase-kg {tag.group(1)}, older than the installed {running}"
         return None
     for raw in _PLUGIN_PATH.findall(textconv):
-        if not as_local_path(raw).exists():
+        if not as_local_path(raw).exists() and not on_other_side(raw):
             return f"names {raw}, which no longer exists"
     return None
 
@@ -306,12 +307,6 @@ def advice(proj: Path) -> str | None:
 
 def on_windows() -> bool:
     return sys.platform == "win32"
-
-
-def in_wsl() -> bool:
-    return sys.platform == "linux" and (
-        bool(os.environ.get("WSL_DISTRO_NAME")) or "microsoft" in platform.release().lower()
-    )
 
 
 def windows_mount(proj: Path, mounts: Path = PROC_MOUNTS) -> str | None:

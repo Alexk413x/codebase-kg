@@ -391,7 +391,7 @@ def _run(data: dict[str, object]) -> None:
     if skip_kg():
         return
     cwd = data.get("cwd")
-    base = Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
+    base = as_local_path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
     try:
         pushes = find_pushes(powershell_to_shell(command) if tool == "PowerShell" else command, base)
     except ValueError:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -239,3 +240,91 @@ def test_a_copilot_paths_list_follows_the_named_file_rule(
     assert run("pre", payload(repo, "grep", files), capsys) == {}
     mixed = {"pattern": "Other", "paths": ["src/Known.py", "src"]}
     assert run("pre", payload(repo, "grep", mixed), capsys)["permissionDecision"] == "deny"
+
+
+# --- the plugin hook file picks its own interpreter ---------------------------
+HOOK_FILE = ROOT / "hooks" / "copilot-hooks.json"
+STUB = "import sys\nprint('RAN', *sys.argv[1:], sys.flags.isolated, sys.flags.no_site, sys.stdin.read())\n"
+unix_only = pytest.mark.skipif(sys.platform == "win32", reason="runs the bash field under sh")
+
+
+def _hook_entry() -> dict[str, Any]:
+    (entry,) = json.loads(HOOK_FILE.read_text(encoding="utf-8"))["hooks"]["preToolUse"]
+    return entry
+
+
+def _plugin_root(tmp_path: Path) -> Path:
+    root = tmp_path / "plugin"
+    (root / "hooks").mkdir(parents=True)
+    (root / "hooks" / "kg_copilot.py").write_text(STUB, encoding="utf-8")
+    return root
+
+
+def _only(tmp_path: Path, *names: str) -> Path:
+    """A PATH folder that holds just `names`, each a wrapper around this interpreter."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name in names:
+        wrapper = folder / name
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    return folder
+
+
+def _run_bash_hook(path: Path, root: Path | None) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": str(path), **({"CLAUDE_PLUGIN_ROOT": str(root)} if root else {})}
+    return subprocess.run(
+        ["/bin/sh", "-c", _hook_entry()["bash"]], input="payload", capture_output=True,
+        text=True, timeout=20, env=env, check=False,
+    )
+
+
+def test_the_plugin_hook_file_has_one_command_per_os_and_no_exec():
+    entry = _hook_entry()
+    assert entry["type"] == "command"
+    assert {"bash", "powershell"} <= entry.keys()
+    assert not {"exec", "args", "command"} & entry.keys()
+    assert "for c in python3 python;" in entry["bash"]
+    ps = entry["powershell"]
+    assert 0 < ps.index("'py'") < ps.index("'python3'") < ps.index("'python')")
+
+
+@unix_only
+def test_the_bash_hook_starts_on_a_host_that_has_only_python3(tmp_path: Path):
+    result = _run_bash_hook(_only(tmp_path, "python3"), _plugin_root(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "RAN pre 1 1 payload"
+
+
+@unix_only
+def test_the_bash_hook_falls_back_to_python(tmp_path: Path):
+    result = _run_bash_hook(_only(tmp_path, "python"), _plugin_root(tmp_path))
+    assert result.returncode == 0 and result.stdout.startswith("RAN pre"), result.stderr
+
+
+@unix_only
+def test_the_bash_hook_allows_the_call_when_no_python_runs(tmp_path: Path):
+    result = _run_bash_hook(_only(tmp_path), _plugin_root(tmp_path))
+    assert result.returncode == 0 and result.stdout == ""
+    assert "no working Python" in result.stderr
+
+
+@unix_only
+def test_the_bash_hook_allows_the_call_when_the_plugin_folder_is_unknown(tmp_path: Path):
+    result = _run_bash_hook(_only(tmp_path, "python3"), None)
+    assert result.returncode == 0 and result.stdout == "" and result.stderr == ""
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell"
+)
+def test_the_powershell_hook_runs_the_adapter(tmp_path: Path):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", _hook_entry()["powershell"]],
+        input="payload", capture_output=True, text=True, timeout=60, check=False,
+        env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(_plugin_root(tmp_path))},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["RAN", "pre", "1", "1", "payload"]
