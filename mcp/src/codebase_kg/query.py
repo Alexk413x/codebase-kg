@@ -16,7 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import cli, tools
+from . import cli, requirement_tools, tools
 from .store import CodeGraph, StoreError, discover_graph
 
 L = tools.DEFAULT_LIMIT
@@ -42,6 +42,10 @@ TOOLS: dict[str, Callable[[CodeGraph, dict[str, Any]], dict[str, Any]]] = {
     "kg_parity_gaps": lambda g, a: tools.kg_parity_gaps(g, a.get("status"), a.get("limit", L), a.get("offset", 0)),
     "kg_stats": lambda g, a: tools.kg_stats(g),
     "kg_validate": _validate,
+    "kg_requirement": lambda g, a: requirement_tools.kg_requirement(g, a["id"]),
+    "kg_requirements_for": lambda g, a: requirement_tools.kg_requirements_for(g, a["node_or_path"]),
+    "kg_overlaps": lambda g, a: requirement_tools.kg_overlaps(g, a.get("threshold", 0.4)),
+    "kg_known_issues": lambda g, a: requirement_tools.kg_known_issues(g, a.get("node_or_path")),
 }
 
 
@@ -86,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
         result = TOOLS[ns.tool](g, call_args)
     except KeyError as exc:
         return _fail(f"missing argument {exc}")
+    except Exception as exc:  # noqa: BLE001 - the command reports every failure as a message
+        return _fail(f"{ns.tool} failed: {type(exc).__name__}: {exc}")
     finally:
         g.close()
     print(cli.dumps(result))

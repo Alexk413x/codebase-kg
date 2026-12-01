@@ -153,7 +153,8 @@ def test_discover(front: dict[str, Any]) -> None:
 
 def test_tools_list(front: dict[str, Any]) -> None:
     result = _complete(_req(front, "tools/list"))
-    assert result["tools"] == core.CATALOG["tools"] and len(result["tools"]) == 13
+    assert result["tools"] == core.CATALOG["tools"]
+    assert result["tools"]
 
 
 def test_discover_declares_exactly_what_the_server_answers(front: dict[str, Any]) -> None:

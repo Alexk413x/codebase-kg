@@ -11,6 +11,10 @@ allowed-tools:
   - mcp__codebase-kg__kg_find_by_kind
   - mcp__codebase-kg__kg_find_by_link
   - mcp__codebase-kg__kg_find_by_reference
+  - mcp__codebase-kg__kg_requirement
+  - mcp__codebase-kg__kg_requirements_for
+  - mcp__codebase-kg__kg_overlaps
+  - mcp__codebase-kg__kg_known_issues
   - mcp__plugin_codebase-kg_codebase-kg__kg_search
   - mcp__plugin_codebase-kg_codebase-kg__kg_node
   - mcp__plugin_codebase-kg_codebase-kg__kg_neighborhood
@@ -18,6 +22,10 @@ allowed-tools:
   - mcp__plugin_codebase-kg_codebase-kg__kg_find_by_kind
   - mcp__plugin_codebase-kg_codebase-kg__kg_find_by_link
   - mcp__plugin_codebase-kg_codebase-kg__kg_find_by_reference
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirements_for
+  - mcp__plugin_codebase-kg_codebase-kg__kg_overlaps
+  - mcp__plugin_codebase-kg_codebase-kg__kg_known_issues
   - Read
   - Grep
   - Glob

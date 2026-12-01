@@ -43,6 +43,12 @@ _WRITES: dict[str, Write] = {
     "kg_remove_reference": lambda e, p, a: e.remove_reference(
         p, a["node_id"], a["url"], a.get("path"), a.get("symbol")
     ),
+    "kg_upsert_requirement": lambda e, p, a: e.upsert_requirement(p, a["requirements"]),
+    "kg_delete_requirement": lambda e, p, a: e.delete_requirement(p, a["ids"], dry_run=a.get("dry_run", True)),
+    "kg_confirm_requirement": lambda e, p, a: e.confirm_requirement(p, a["id"], a["reason"], a.get("links")),
+    "kg_upsert_known_issue": lambda e, p, a: e.upsert_known_issue(p, a["known_issues"]),
+    "kg_delete_known_issue": lambda e, p, a: e.delete_known_issue(p, a["ids"], dry_run=a.get("dry_run", True)),
+    "kg_confirm_known_issue": lambda e, p, a: e.confirm_known_issue(p, a["id"], a["reason"]),
 }
 WRITE_TOOLS = frozenset(_WRITES)
 

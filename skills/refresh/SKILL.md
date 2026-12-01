@@ -13,7 +13,17 @@ allowed-tools:
   - mcp__codebase-kg__kg_remove_link
   - mcp__codebase-kg__kg_add_reference
   - mcp__codebase-kg__kg_remove_reference
+  - mcp__codebase-kg__kg_upsert_requirement
+  - mcp__codebase-kg__kg_delete_requirement
+  - mcp__codebase-kg__kg_confirm_requirement
+  - mcp__codebase-kg__kg_upsert_known_issue
+  - mcp__codebase-kg__kg_delete_known_issue
+  - mcp__codebase-kg__kg_confirm_known_issue
   - mcp__codebase-kg__kg_neighborhood
+  - mcp__codebase-kg__kg_requirement
+  - mcp__codebase-kg__kg_requirements_for
+  - mcp__codebase-kg__kg_overlaps
+  - mcp__codebase-kg__kg_known_issues
   - mcp__plugin_codebase-kg_codebase-kg__kg_search
   - mcp__plugin_codebase-kg_codebase-kg__kg_node
   - mcp__plugin_codebase-kg_codebase-kg__kg_find_by_path
@@ -23,7 +33,17 @@ allowed-tools:
   - mcp__plugin_codebase-kg_codebase-kg__kg_remove_link
   - mcp__plugin_codebase-kg_codebase-kg__kg_add_reference
   - mcp__plugin_codebase-kg_codebase-kg__kg_remove_reference
+  - mcp__plugin_codebase-kg_codebase-kg__kg_upsert_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_delete_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_confirm_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_upsert_known_issue
+  - mcp__plugin_codebase-kg_codebase-kg__kg_delete_known_issue
+  - mcp__plugin_codebase-kg_codebase-kg__kg_confirm_known_issue
   - mcp__plugin_codebase-kg_codebase-kg__kg_neighborhood
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirements_for
+  - mcp__plugin_codebase-kg_codebase-kg__kg_overlaps
+  - mcp__plugin_codebase-kg_codebase-kg__kg_known_issues
   - Read
   - Grep
   - Glob
