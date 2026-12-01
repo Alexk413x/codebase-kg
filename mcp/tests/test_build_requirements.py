@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from codebase_kg import build as build_cli
-from codebase_kg import export
+from codebase_kg import export, writer
 
 SHA_A = "0123456789abcdef" * 4
 SHA_B = "fedcba9876543210" * 4
@@ -246,51 +246,89 @@ def test_a_document_without_rows_exports_no_row_keys(
 
 
 # --- refusals ----------------------------------------------------------------
+def _node(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {"id": "saved", "kind": "Entity", "description": "A saved article."}
+    row.update(over)
+    return row
+
+
 REFUSALS = [
     pytest.param(
         {"requirements": [_requirement(id="RULE-9", requirement="Added for ACME-1.")]},
         ("requirement 'RULE-9'", "ticket refs"),
+        "requirement",
         id="requirement-text-fails-the-cleaner",
     ),
     pytest.param(
         {"known_issues": [_known_issue(id="KI-9", symptom="Broken since ACME-1.")]},
         ("known issue 'KI-9'", "ticket refs"),
+        "known issue",
         id="symptom-fails-the-cleaner",
     ),
     pytest.param(
         {"requirements": [_requirement(links=[{"kind": "tested-by", "node": "ghost"}])]},
         ("requirement 'RULE-1'", "'ghost'", "not in the graph"),
+        "requirement",
         id="link-to-an-absent-node",
+    ),
+    pytest.param(
+        {"requirements": [_requirement(links=[{"kind": "tested-by", "target": "peer.db#"}])]},
+        ("requirement 'RULE-1'", "link kind='tested-by'", "peer.db#"),
+        "requirement",
+        id="link-target-fails-the-cleaner",
     ),
     pytest.param(
         {"known_issues": [_known_issue(node="ghost")]},
         ("known issue 'KI-1'", "'ghost'", "not in the graph"),
+        "known issue",
         id="known-issue-on-an-absent-node",
     ),
     pytest.param(
         {"requirements": [_requirement(), _requirement()]},
         ("duplicate requirement ids: RULE-1",),
+        "requirement",
         id="duplicate-requirement-ids",
     ),
     pytest.param(
         {"known_issues": [_known_issue(), _known_issue()]},
         ("duplicate known issue ids: KI-1",),
+        "known issue",
         id="duplicate-known-issue-ids",
     ),
     pytest.param(
         {"requirements": [_requirement(links=[{"kind": "tested-by", "node": "saved"}] * 2)]},
         ("requirement 'RULE-1'", "twice"),
+        "requirement",
         id="the-same-link-twice",
+    ),
+    pytest.param(
+        {"nodes": [_node(description="Added for ACME-1.")]},
+        ("node 'saved'", "ticket refs"),
+        "node",
+        id="node-text-fails-the-cleaner",
+    ),
+    pytest.param(
+        {"nodes": [_node(id="requirement", edges=["ghost"])]},
+        ("node 'requirement' has a dangling edge to 'ghost'",),
+        "node",
+        id="dangling-edge",
+    ),
+    pytest.param(
+        {"nodes": [_node(), _node()]},
+        ("duplicate node ids: saved",),
+        "node",
+        id="duplicate-node-ids",
     ),
 ]
 
 
-@pytest.mark.parametrize(("rows", "expected"), REFUSALS)
+@pytest.mark.parametrize(("rows", "expected", "kind"), REFUSALS)
 def test_a_refused_row_is_named_and_nothing_is_written(
     repo: Path,
     capsys: pytest.CaptureFixture[str],
     rows: dict[str, Any],
     expected: tuple[str, ...],
+    kind: str,
 ) -> None:
     source = _write_json(repo, _doc(**rows))
     out = repo / "knowledge" / "code_graph.db"
@@ -300,9 +338,33 @@ def test_a_refused_row_is_named_and_nothing_is_written(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "refused to build" in captured.err
-    assert "Nothing was written" in captured.err
+    assert captured.err.endswith(
+        f"\n[codebase-kg] Nothing was written. Fix that {kind} and run again.\n"
+    )
     for text in expected:
         assert text in captured.err
+    assert list(out.parent.iterdir()) == []
+
+
+def test_a_refusal_that_names_no_row_kind_says_row(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def locked(src: Path, dst: Path) -> None:
+        raise PermissionError("file is open")
+
+    source = _write_json(repo, _full_doc())
+    out = repo / "knowledge" / "code_graph.db"
+    monkeypatch.setattr(writer.os, "replace", locked)
+    monkeypatch.setattr(writer.time, "sleep", lambda _: None)
+
+    assert build_cli.main([str(source), "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "refused to build: could not replace" in captured.err
+    assert captured.err.endswith(
+        "\n[codebase-kg] Nothing was written. Fix that row and run again.\n"
+    )
     assert list(out.parent.iterdir()) == []
 
 

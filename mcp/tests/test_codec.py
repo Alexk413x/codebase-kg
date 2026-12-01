@@ -6,7 +6,10 @@ import dataclasses
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
 import pytest
 from codebase_kg import build as build_cli
@@ -711,3 +714,54 @@ def test_text_content_and_node_existence_are_not_checked() -> None:
     })
     assert got.requirements[0].requirement == "Fixed on 2026-01-01 (ACME-1)."
     assert got.known_issues[0].node_id == "ghost"
+
+
+# --- reject_unknown_keys -----------------------------------------------------
+_ACCEPTED = ("title", "status", "why")
+
+
+def _unknown_key_message(raw: Mapping[str, Any]) -> str:
+    with pytest.raises(codec.DecodeError) as exc:
+        codec.reject_unknown_keys(raw, _ACCEPTED, "row 3")
+    return str(exc.value)
+
+
+def test_a_close_unknown_key_gets_a_hint_and_the_accepted_keys() -> None:
+    assert _unknown_key_message({"titel": "x"}) == (
+        "row 3: unknown key 'titel', did you mean 'title'? "
+        "Accepted keys: title, status, why."
+    )
+
+
+def test_an_unknown_key_with_no_close_match_gets_no_hint() -> None:
+    assert _unknown_key_message({"zzz": "x"}) == (
+        "row 3: unknown key 'zzz'. Accepted keys: title, status, why."
+    )
+
+
+def test_several_unknown_keys_are_all_named_in_order() -> None:
+    raw = {"titel": 1, "status": 2, "zzz": 3, "statsu": 4}
+    assert _unknown_key_message(raw) == (
+        "row 3: unknown key 'titel', did you mean 'title'? "
+        "unknown key 'zzz'. "
+        "unknown key 'statsu', did you mean 'status'? "
+        "Accepted keys: title, status, why."
+    )
+
+
+@pytest.mark.parametrize("raw", [{}, {"title": 1}, {"why": None, "status": "s", "title": "t"}])
+def test_accepted_keys_pass_silently(raw: Mapping[str, Any]) -> None:
+    assert codec.reject_unknown_keys(raw, _ACCEPTED, "row 3") is None
+
+
+def test_a_mapping_that_is_not_a_dict_is_checked_the_same_way() -> None:
+    assert codec.reject_unknown_keys(MappingProxyType({"why": 1}), _ACCEPTED, "row 3") is None
+    assert "did you mean 'why'?" in _unknown_key_message(MappingProxyType({"whyy": 1}))
+
+
+def test_a_key_that_is_not_a_string_is_refused_not_crashed_on() -> None:
+    assert "unknown key '7'. " in _unknown_key_message({7: "x"})  # type: ignore[dict-item]
+
+
+def test_no_private_alias_of_the_unknown_key_check_remains() -> None:
+    assert not hasattr(codec, "_reject_unknown_keys")

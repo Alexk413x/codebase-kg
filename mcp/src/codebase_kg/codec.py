@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any, TypeVar
 
@@ -231,7 +232,7 @@ def _row_values(
 ) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise DecodeError(f"{where}: must be an object")
-    _reject_unknown_keys(raw, tuple(_json_key(f.name) for f in fields(model)), where)
+    reject_unknown_keys(raw, tuple(_json_key(f.name) for f in fields(model)), where)
     for key in required:
         if not isinstance(raw.get(key), str) or not raw[key]:
             raise DecodeError(f"{where}: `{key}` is required and must be a non-empty string")
@@ -249,7 +250,7 @@ def _row_values(
     return values
 
 
-def _reject_unknown_keys(raw: dict[str, Any], accepted: tuple[str, ...], where: str) -> None:
+def reject_unknown_keys(raw: Mapping[str, Any], accepted: tuple[str, ...], where: str) -> None:
     found = []
     for key in (str(k) for k in raw if k not in accepted):
         close = difflib.get_close_matches(key, accepted, n=1)

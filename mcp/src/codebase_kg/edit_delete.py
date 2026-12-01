@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from . import links
 from .edit_core import Change, EditError, apply
 from .edit_nodes import prune_sources
-from .schema import REFERENCE_TABLE, has_reference_table
-from .store import CodeGraph
+from .schema import (
+    KNOWN_ISSUE_TABLE,
+    REFERENCE_TABLE,
+    REQUIREMENT_LINK_TABLE,
+    has_known_issue_table,
+    has_reference_table,
+    has_requirement_table,
+)
+from .store import CodeGraph, StoreError
 
 
 def _impact(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
@@ -96,7 +104,54 @@ def _impact(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
         "references": cited,
         "baselines": baselines,
         "counterparts": counterparts,
+        "requirement_links": _requirement_links(conn, ids),
+        "known_issues": _known_issues(conn, ids),
     }
+
+
+def _requirement_links(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, str]]:
+    if not has_requirement_table(conn):
+        return []
+    marks = ",".join("?" * len(ids))
+    return [
+        {"requirement_id": r["req_id"], "node": r["node_id"], "kind": r["kind"]}
+        for r in conn.execute(
+            f"SELECT req_id, node_id, kind FROM {REQUIREMENT_LINK_TABLE}"
+            f" WHERE node_id IN ({marks}) ORDER BY node_id, req_id, kind",
+            tuple(ids),
+        )
+    ]
+
+
+def _known_issues(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, str]]:
+    if not has_known_issue_table(conn):
+        return []
+    marks = ",".join("?" * len(ids))
+    return [
+        {"id": r["id"], "node": r["node_id"]}
+        for r in conn.execute(
+            f"SELECT id, node_id FROM {KNOWN_ISSUE_TABLE} WHERE node_id IN ({marks})"
+            " ORDER BY node_id, id",
+            tuple(ids),
+        )
+    ]
+
+
+def _blocking_rows_message(impact: Mapping[str, Any]) -> str:
+    blockers: list[str] = []
+    rows = impact["requirement_links"]
+    if rows:
+        ids = sorted({r["requirement_id"] for r in rows})
+        blockers.append(f"{len(rows)} requirement link(s) (requirements: {', '.join(ids[:10])})")
+    rows = impact["known_issues"]
+    if rows:
+        ids = sorted(r["id"] for r in rows)
+        blockers.append(f"{len(rows)} known issue(s) ({', '.join(ids[:10])})")
+    return (
+        f"{' and '.join(blockers)} point at these nodes and ON DELETE RESTRICT blocks "
+        f"the delete. Remove or re-point those rows first; cascade_inbound does not "
+        f"remove them. Nothing was deleted."
+    )
 
 
 def _preview(path: Path, ids: list[str]) -> dict[str, Any]:
@@ -106,14 +161,13 @@ def _preview(path: Path, ids: list[str]) -> dict[str, Any]:
     can go wrong, and a code path that writes a temp file to tell you what a
     delete would do has already done more than it promised.
     """
-    graph = CodeGraph(path)  # refuses a file that is not a graph this server speaks
-    graph.close()
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
     try:
-        return _impact(conn, ids)
-    finally:
-        conn.close()
+        CodeGraph(path).close()
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            return _impact(conn, ids)
+    except (StoreError, sqlite3.Error) as exc:
+        raise EditError(f"cannot preview the delete: {exc}") from exc
 
 
 def _impact_notes(impact: Mapping[str, Any]) -> list[str]:
@@ -132,6 +186,18 @@ def _impact_notes(impact: Mapping[str, Any]) -> list[str]:
             f"{len(impact['inbound_edges'])} edge(s) point AT these nodes and are "
             f"protected by ON DELETE RESTRICT -- pass cascade_inbound to remove them, "
             f"or re-point them first"
+        )
+    if impact["requirement_links"]:
+        notes.append(
+            f"{len(impact['requirement_links'])} requirement link(s) point at these nodes "
+            f"and block the delete -- remove or re-point them first; cascade_inbound does "
+            f"not remove them"
+        )
+    if impact["known_issues"]:
+        notes.append(
+            f"{len(impact['known_issues'])} known issue(s) are anchored to these nodes "
+            f"and block the delete -- remove or re-point them first; cascade_inbound does "
+            f"not remove them"
         )
     if impact["counterparts"]:
         notes.append(
@@ -176,6 +242,8 @@ def delete_node(
             raise EditError(
                 f"no such node(s): {', '.join(impact['missing'])}. Nothing was deleted."
             )
+        if impact["requirement_links"] or impact["known_issues"]:
+            raise EditError(_blocking_rows_message(impact))
         changes: list[Change] = []
         if impact["inbound_edges"] and not cascade_inbound:
             raise EditError(

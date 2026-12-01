@@ -75,6 +75,9 @@ def _blocking(report: Mapping[str, Any]) -> set[str]:
     are advisory by design (SCHEMA.md §6.3, GRAPH-LINKS.md §4) -- blocking on them
     would reject an edit for a fact about the source tree that the edit neither
     caused nor can fix, which is how a check trains people to bypass it.
+
+    A requirement finding leaves out `message`, so rewording that text does not
+    make an old finding read as new.
     """
     out = {f"counterpart {i['node']}: {i['issue']}" for i in report["counterpart_issues"]}
     out |= {f"description {i['node']}: {i['issue']}" for i in report["description_issues"]}
@@ -87,6 +90,11 @@ def _blocking(report: Mapping[str, Any]) -> set[str]:
     out |= {
         f"reference {i['node']} {i['url']} -> {i['narrows_to']}: {i['issue']}"
         for i in report["reference_issues"]
+    }
+    out |= {
+        f"requirement {i['req_id']} {i['kind']} {i.get('node') or i.get('target')}: broken"
+        for i in report.get("requirement_issues", [])
+        if i["counts_against_ok"]
     }
     out |= {f"coverage gap: {p}" for p in report["coverage"].get("gaps", [])}
     return out
@@ -164,9 +172,10 @@ def _land_canonical(edited: Path, target: Path) -> None:
     order as the edit happened to produce them. Reading the content back and
     handing it to `writer.build` is what `export -> build` does, so the file that
     lands is byte-identical to a rebuild of the same content (writer.py, top).
-    Baselines (`sources`) are passed through and no source tree is given, so no
-    digest is recomputed. A v3 graph is rebuilt as v3: only a written reference
-    moves it to v4, and that already happened on the copy.
+    Baselines (`sources`), requirement rows and known-issue rows are passed
+    through, fingerprints included, and no source tree is given, so no digest is
+    recomputed. The build keeps the version stamped on the copy: only the
+    mutation moves a graph to a later schema (SCHEMA.md §13, §14.10).
     """
     try:
         graph = upgrade.read_graph(edited)
