@@ -21,7 +21,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from . import clean, staleness
+from . import clean, requirement_tools, staleness
 from .coverage import CoverageReport, classify, dir_may_hold, resolve_source_base
 from .links import Resolution, resolve
 from .store import CodeGraph, StoreError, tokenize
@@ -89,11 +89,13 @@ def open_peer(graph: CodeGraph) -> Iterator[CodeGraph | None]:
 def kg_search(
     graph: CodeGraph, query: str, kind: str | None = None, limit: int = 10
 ) -> dict[str, Any]:
-    """Ranked full-text search over id, kind, description and anchors."""
+    """Ranked full-text search over id, kind, description and anchors, with the
+    matching requirements listed beside the nodes."""
+    requirements = requirement_tools.search_requirements(graph, query, limit)
     # Over-fetch so a `kind` filter still has candidates left to rank.
     hits = graph.search_ids(query, limit * 5 if kind else limit * 2)
     if not hits:
-        return {"query": query, "count": 0, "results": []}
+        return {"query": query, "count": 0, "results": [], "requirements": requirements}
     nodes = {n.id: n for n in graph.nodes([nid for nid, _ in hits], with_edges=False)}
 
     q = query.lower().strip()
@@ -136,20 +138,32 @@ def kg_search(
         )
     scored.sort(key=lambda s: (s[0], s[1]))
     results = [payload for _, _, payload in scored]
-    return {"query": query, "count": len(results), "results": results[:limit]}
+    return {
+        "query": query,
+        "count": len(results),
+        "results": results[:limit],
+        "requirements": requirements,
+    }
 
 
 # --------------------------------------------------------------------------- #
 # kg_node
 # --------------------------------------------------------------------------- #
-def kg_node(graph: CodeGraph, id: str) -> dict[str, Any]:
-    """Full node by id."""
+def kg_node(graph: CodeGraph, id: str, repo_root: str | None = None) -> dict[str, Any]:
+    """Full node by id, with the requirements it serves and its known issues."""
     n = graph.node(id)
     if n is None:
         return {"found": False, "id": id, "did_you_mean": graph.similar_ids(id)}
     out = n.to_dict()
     out["found"] = True
     out["inbound_edges"] = graph.inbound(id)
+    base = _resolve_source_base(graph, repo_root)
+    out["requirements"], warnings = requirement_tools.node_requirements(
+        graph, id, source_base=base
+    )
+    out["known_issues"] = requirement_tools.node_known_issues(graph, id, source_base=base)
+    if warnings:
+        out["warnings"] = [*out.get("warnings", []), *warnings]
     return out
 
 
@@ -215,7 +229,11 @@ def kg_find_by_kind(
 # kg_find_by_path
 # --------------------------------------------------------------------------- #
 def kg_find_by_path(
-    graph: CodeGraph, path: str, limit: int = DEFAULT_LIMIT, offset: int = 0
+    graph: CodeGraph,
+    path: str,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    repo_root: str | None = None,
 ) -> dict[str, Any]:
     """Reverse lookup: which node(s) own a source file.
 
@@ -226,14 +244,24 @@ def kg_find_by_path(
     found, paging = _page(
         graph.by_path(path), limit, offset, "Pass a longer repo-relative path"
     )
+    ids = [n.id for n, _ in found]
     # One query for every match's inbound edges, rather than one per match —
     # a bare filename can legitimately hit many nodes.
-    inbound = graph.inbound_many([n.id for n, _ in found])
-    return {
-        "path": path,
-        "count": len(found),
-        **paging,
-        "nodes": [
+    inbound = graph.inbound_many(ids)
+    attached, warnings = (
+        requirement_tools.node_fields(
+            graph, ids, source_base=_resolve_source_base(graph, repo_root)
+        )
+        if ids
+        else ({}, [])
+    )
+    nodes: list[dict[str, Any]] = []
+    requirements: dict[tuple[tuple[str, str], ...], dict[str, str]] = {}
+    for n, anchors in found:
+        for row in attached[n.id]["requirements"]:
+            owned = {**row, "node": n.id}
+            requirements[tuple(owned.items())] = owned
+        nodes.append(
             {
                 "id": n.id,
                 "kind": n.kind,
@@ -241,10 +269,19 @@ def kg_find_by_path(
                 "matched_anchors": [str(a) for a in anchors],
                 "edges": n.edges,
                 "inbound_edges": inbound.get(n.id, []),
+                "known_issues": attached[n.id]["known_issues"],
             }
-            for n, anchors in found
-        ],
+        )
+    out: dict[str, Any] = {
+        "path": path,
+        "count": len(found),
+        **paging,
+        "nodes": nodes,
+        "requirements": list(requirements.values()),
     }
+    if warnings:
+        out["warnings"] = list(dict.fromkeys(warnings))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -371,14 +408,19 @@ def repo_staleness(graph: CodeGraph, repo_root: str | None = None) -> dict[str, 
     Goes through `staleness.classify` like every other caller, so the count here
     is the same count the hooks print.
     """
-    base = _resolve_source_base(graph, repo_root)
+    return _staleness_at(graph, _resolve_source_base(graph, repo_root))[0]
+
+
+def _staleness_at(graph: CodeGraph, base: Path | None) -> tuple[dict[str, Any], list[str]]:
+    """The staleness report, and every stale node rather than the report's sample."""
     if base is None:
-        return staleness.unchecked("no source tree found for the graph's anchors")
+        return staleness.unchecked("no source tree found for the graph's anchors"), []
     anchored = graph.anchor_paths()
     split = staleness.classify(
         anchored, graph.sources(), staleness.digest_tree(anchored, base)
     )
-    return staleness.report(split, graph.node_ids_for_paths(split.stale))
+    stale_nodes = graph.node_ids_for_paths(split.stale)
+    return staleness.report(split, stale_nodes), stale_nodes
 
 
 def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
@@ -386,6 +428,8 @@ def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
     counts = graph.counts()
     isolated = graph.isolated_ids(limit=20)
     isolated_total = graph.isolated_count()
+    base = _resolve_source_base(graph, repo_root)
+    drift, changed = _staleness_at(graph, base)
     return {
         "codebase": meta.codebase,
         "root": meta.root,
@@ -402,7 +446,10 @@ def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
         "isolated_nodes": {"count": isolated_total, "ids": isolated},
         # The standing drift total, reported where an agent orients first.
         # `kg_validate` returns this same block from the same helper.
-        "staleness": repo_staleness(graph, repo_root),
+        "staleness": drift,
+        "requirements": requirement_tools.requirement_stats(
+            graph, changed_node_ids=set(changed), source_base=base
+        ),
     }
 
 
@@ -653,15 +700,18 @@ def kg_validate(
     # peer graph does not: cartographer is an optional install, and failing here
     # would make it mandatory by the back door (GRAPH-LINKS.md §4).
     broken_links = [i for i in external_link_issues if i["severity"] == "error"]
+    requirement_issues = requirement_tools.requirement_issues(graph, source_base=base)
+    broken_requirements = [i for i in requirement_issues if i["counts_against_ok"]]
     ok = not (
         counterpart_issues or description_issues or checks.issues or cov.gaps or broken_links
-        or reference_issues
+        or reference_issues or broken_requirements
     )
     return {
         "ok": ok,
         "advisory": True,
         "external_link_issues": external_link_issues,
         "reference_issues": reference_issues,
+        "requirement_issues": requirement_issues,
         "source_checked": base is not None,
         "source_base": str(base) if base else None,
         "anchors_checked": checks.checked,
@@ -698,6 +748,7 @@ ISSUE_LISTS = (
     "description_issues",
     "external_link_issues",
     "reference_issues",
+    "requirement_issues",
 )
 
 
@@ -711,7 +762,7 @@ def cap_issues(report: dict[str, Any], limit: int = DEFAULT_LIMIT) -> dict[str, 
         items = report[key]
         counts[key] = len(items)
         if len(items) > limit:
-            out[key] = items[:limit]
+            out[key] = sorted(items, key=lambda i: not i.get("counts_against_ok"))[:limit]
             cut.append(key)
     out["issue_counts"] = counts
     out["truncated"] = bool(cut)

@@ -749,6 +749,470 @@ def test_peers_are_read_without_being_changed_and_are_closed(
     assert peer.read_bytes() == before
 
 
+# --- PeerSet -----------------------------------------------------------------
+
+PeerSet = requirement_peers.PeerSet
+ABSOLUTE_ENTRY = "/abs/knowledge/code_graph.db"
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, sqlite3.Connection]]:
+    seen: list[tuple[Path, sqlite3.Connection]] = []
+    real_open = requirement_peers._open_read_only
+
+    def recording_open(path: Path) -> sqlite3.Connection:
+        con = real_open(path)
+        seen.append((path.resolve(), con))
+        return con
+
+    monkeypatch.setattr(requirement_peers, "_open_read_only", recording_open)
+    return seen
+
+
+@pytest.fixture
+def hashed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    seen: list[Path] = []
+    real_sha = staleness.file_sha
+
+    def recording_sha(path: Path) -> str | None:
+        seen.append(path)
+        return real_sha(path)
+
+    monkeypatch.setattr(staleness, "file_sha", recording_sha)
+    return seen
+
+
+def _assert_closed(con: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.ProgrammingError):
+        con.execute("SELECT 1")
+
+
+def _garbage(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"not a database, " * 100)
+    return path
+
+
+def _unreadable_peers(here: Path) -> None:
+    knowledge = here.parent
+    _garbage(knowledge / "garbage.db")
+    _sql(knowledge / "unrelated.db", "CREATE TABLE unrelated (x);")
+    _sql(knowledge / "legacy.db", _entity("screen"))
+    _sql(knowledge / "odd.db", _entity("node") + _anchor_rows("x'00ff'"))
+    _sql(
+        knowledge / "undeclared.db",
+        _entity("node") + "INSERT INTO meta VALUES ('node_table', 'absent');",
+    )
+
+
+def test_a_peer_set_opens_nothing_until_it_is_asked(
+    here: Path, there: Path, opened: list[tuple[Path, sqlite3.Connection]]
+) -> None:
+    with PeerSet(here, _meta(peers=PEER_ENTRY)) as peers:
+        assert peers.paths == [there.resolve()]
+        assert peers.warnings == []
+    assert opened == []
+
+
+@pytest.mark.parametrize("peers_value", [None, "", PEER_ENTRY, f"{ABSOLUTE_ENTRY}\ngone.db"])
+def test_peer_set_paths_are_the_peer_paths(here: Path, peers_value: str | None) -> None:
+    meta = _meta(peers=peers_value)
+    external = [ExternalLink("screens.db#home"), ExternalLink(PEER_TARGET)]
+    with PeerSet(str(here), meta, iter(external)) as peers:
+        assert peers.paths == requirement_peers.peer_paths(meta, here, external)
+        peers.paths.clear()
+        assert peers.paths == requirement_peers.peer_paths(meta, here, external)
+
+
+def test_a_peer_set_without_meta_takes_the_peers_from_external_links(
+    here: Path, there: Path
+) -> None:
+    with PeerSet(here) as peers:
+        assert peers.paths == []
+    with PeerSet(here, external_links=[ExternalLink(PEER_TARGET)]) as peers:
+        assert peers.paths == [there.resolve()]
+
+
+def test_requirement_links_over_several_nodes_open_each_peer_once(
+    here: Path, tmp_path: Path, opened: list[tuple[Path, sqlite3.Connection]]
+) -> None:
+    first = _implements("../../here/knowledge/code_graph.db#screen_total")
+    second = _implements("../../here/knowledge/code_graph.db#screen_tax")
+    tested = RequirementLink(kind="tested-by", target=first.target)
+    a = _peer_with_requirements(tmp_path, "a", _requirement("RULE-5", second, first))
+    b = _peer_with_requirements(
+        tmp_path,
+        "b",
+        _requirement("RULE-9", tested),
+        _requirement("RULE-3", tested, first, second),
+    )
+    entries = "../../b/knowledge/code_graph.db\n../../a/knowledge/code_graph.db"
+    ids = ["screen_total", "screen_tax", "screen_none"]
+    expected = {node_id: _requirements_for(here, node_id, entries)[0] for node_id in ids}
+    assert [len(expected[node_id]) for node_id in ids] == [4, 2, 0]
+    opened.clear()
+
+    with PeerSet(here, _meta(peers=entries)) as peers:
+        assert peers.requirement_links(ids) == expected
+        assert peers.requirement_links(set(ids)) == expected
+        assert peers.requirement_links([]) == {}
+        assert peers.warnings == []
+
+    assert [path for path, _ in opened] == [a.resolve(), b.resolve()]
+
+
+def test_requirement_links_skip_a_peer_that_fails_while_being_read(
+    here: Path, tmp_path: Path
+) -> None:
+    _peer_with_requirements(tmp_path, "a", _requirement("RULE-1", _implements(HERE_TARGET)))
+    broken = _peer_with_requirements(
+        tmp_path, "b", _requirement("RULE-2", _implements(HERE_TARGET))
+    )
+    _sql(broken, "UPDATE requirement SET acceptance = x'00ff';")
+    entries = "../../a/knowledge/code_graph.db\n../../b/knowledge/code_graph.db"
+    _, expected = _requirements_for(here, peers=entries)
+
+    with PeerSet(here, _meta(peers=entries)) as peers:
+        for _ in range(2):
+            rows = peers.requirement_links(["screen_total", "screen_tax"])
+            assert [r.requirement.id for r in rows["screen_total"]] == ["RULE-1"]
+            assert rows["screen_tax"] == []
+        assert peers.warnings == expected
+
+    assert len(expected) == 1
+    assert "rule text is not a string" in expected[0]
+
+
+def test_targets_in_one_peer_open_it_once_and_hash_each_file_once(
+    here: Path,
+    tmp_path: Path,
+    opened: list[tuple[Path, sqlite3.Connection]],
+    hashed: list[Path],
+) -> None:
+    peer = _repo(
+        tmp_path,
+        "there",
+        [_node("adder", "add.py", "sum.py"), _node("other", "add.py", "other.py")],
+    )
+    requirement = _requirement()
+    targets = [f"{PEER_ENTRY}#{name}" for name in ("adder", "other", "adder", "missing")]
+    targets.append("..\\..\\there\\knowledge\\code_graph.db#other")
+
+    with PeerSet(here) as peers:
+        for target in targets * 2:
+            peers.target_state(_implements(target, "a" * 64), requirement)
+            peers.target_description(target)
+
+    assert [path for path, _ in opened] == [peer.resolve()]
+    assert sorted(p.name for p in hashed) == ["add.py", "other.py", "sum.py"]
+
+
+def test_two_peers_over_one_source_tree_hash_a_file_once(
+    here: Path, there: Path, hashed: list[Path]
+) -> None:
+    second = there.parent / "second.db"
+    second.write_bytes(there.read_bytes())
+    targets = [PEER_TARGET, "../../there/knowledge/second.db#adder"]
+
+    with PeerSet(here) as peers:
+        found = [peers.target_fingerprint(_requirement(), target) for target in targets]
+
+    assert found[0] == found[1]
+    assert sorted(p.name for p in hashed) == ["add.py", "sum.py"]
+
+
+def test_a_missing_peer_source_file_is_read_once(
+    here: Path, there: Path, tmp_path: Path, hashed: list[Path]
+) -> None:
+    (tmp_path / "there" / "sum.py").unlink()
+    with PeerSet(here) as peers:
+        for _ in range(2):
+            assert peers.target_fingerprint(_requirement(), PEER_TARGET) == (Resolution.OK, None)
+    assert sorted(p.name for p in hashed) == ["add.py", "sum.py"]
+
+
+def test_a_source_file_that_cannot_be_digested_gives_no_fingerprint(
+    here: Path, there: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(path: Path) -> str | None:
+        raise ValueError("unusable path")
+
+    monkeypatch.setattr(staleness, "file_sha", refuse)
+    with PeerSet(here) as peers:
+        assert peers.target_fingerprint(_requirement(), PEER_TARGET) == (Resolution.OK, None)
+
+
+def test_an_unexpected_error_propagates_and_the_connections_close(
+    here: Path,
+    there: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    opened: list[tuple[Path, sqlite3.Connection]],
+) -> None:
+    def explode(path: Path) -> str | None:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(staleness, "file_sha", explode)
+    with pytest.raises(RuntimeError, match="unexpected"), PeerSet(here) as peers:
+        peers.target_fingerprint(_requirement(), PEER_TARGET)
+    [(_, con)] = opened
+    _assert_closed(con)
+
+
+def test_target_state_agrees_with_the_wrapper(
+    here: Path, there: Path, tmp_path: Path
+) -> None:
+    _unreadable_peers(here)
+    _repo(tmp_path, "partial", [_node("adder", "add.py", "sum.py")])
+    (tmp_path / "partial" / "sum.py").unlink()
+    requirement = _requirement()
+    current = _confirm(requirement, here)
+    old = "a" * 64
+    cases = [
+        (PEER_TARGET, current, "confirmed"),
+        (PEER_TARGET, old, "suspect"),
+        (PEER_TARGET, None, "unconfirmed"),
+        ("code_graph.db#", old, "broken"),
+        (f"{PEER_ENTRY}#missing", old, "broken"),
+        ("/abs/knowledge/code_graph.db#adder", old, "broken"),
+        ("gone.db#adder", old, "unverifiable"),
+        ("garbage.db#adder", old, "unverifiable"),
+        ("unrelated.db#adder", old, "unverifiable"),
+        ("undeclared.db#adder", old, "unverifiable"),
+        ("legacy.db#adder", old, "unverifiable"),
+        ("odd.db#adder", old, "unverifiable"),
+        ("../../partial/knowledge/code_graph.db#adder", old, "unverifiable"),
+        (f"{'x' * 5000}.db#adder", old, "unverifiable"),
+    ]
+
+    with PeerSet(here) as peers:
+        for target, stored, state in cases * 2:
+            link = _implements(target, stored)
+            assert peers.target_state(link, requirement) == state, target
+            assert _state(requirement, here, target, stored) == state, target
+            assert peers.target_fingerprint(
+                requirement, target
+            ) == requirement_peers.target_fingerprint(requirement, target, here), target
+
+
+def test_a_target_through_an_absent_directory_matches_resolve_after_the_peer_is_open(
+    here: Path, there: Path
+) -> None:
+    detour = f"nowhere/../{PEER_TARGET}"
+    with PeerSet(here) as peers:
+        assert peers.target_fingerprint(_requirement(), PEER_TARGET)[0] is Resolution.OK
+        outcome, _ = peers.target_fingerprint(_requirement(), detour)
+    assert outcome is links.resolve(here.parent, detour)
+
+
+def test_target_description_is_the_entity_description(here: Path, there: Path) -> None:
+    _unreadable_peers(here)
+    _sql(
+        here.parent / "screens.db",
+        "CREATE TABLE screen (id TEXT PRIMARY KEY, description);"
+        "INSERT INTO screen VALUES ('home', 'The first screen.'), ('blob', x'00ff');",
+    )
+    with PeerSet(here) as peers:
+        assert peers.target_description(PEER_TARGET) == "Adds the inputs of a sum."
+        assert peers.target_description("screens.db#home") == "The first screen."
+        for target in (
+            "screens.db#blob",
+            "screens.db#missing",
+            "legacy.db#adder",
+            "code_graph.db#",
+            "/abs/knowledge/code_graph.db#adder",
+            "gone.db#adder",
+            "garbage.db#adder",
+            "unrelated.db#adder",
+            "undeclared.db#adder",
+        ):
+            assert peers.target_description(target) is None, target
+
+
+def test_an_entity_table_without_a_description_is_not_a_warning(here: Path) -> None:
+    _sql(here.parent / "legacy.db", _entity("screen"))
+    with PeerSet(here) as peers:
+        assert peers.target_description("legacy.db#adder") is None
+        assert peers.warnings == []
+
+
+def test_the_warning_texts() -> None:
+    assert requirement_peers.PEER_ABSENT_WARNING.format(peer="p.db") == (
+        "p.db: peer graph not in this repo — supported, its requirements are unverifiable here"
+    )
+    assert requirement_peers.PEER_UNREADABLE_WARNING.format(peer="p.db", reason="why") == (
+        "p.db: peer file is not a graph we can read — unknown, not broken (why)"
+    )
+    assert requirement_peers.ABSOLUTE_PEER_WARNING.format(entry="/p.db") == (
+        "/p.db: a meta.peers path must be relative to knowledge/, not an absolute path"
+    )
+
+
+def test_warnings_list_absolute_entries_then_each_skipped_peer_in_touch_order(
+    here: Path, there: Path, tmp_path: Path
+) -> None:
+    garbage = _garbage(_graph_path(tmp_path, "garbage")).resolve()
+    gone = _graph_path(tmp_path, "gone").resolve()
+    outside = _garbage(here.parent / "outside.db").resolve()
+    names = ("gone", "garbage")
+    entries = "\n".join(
+        [ABSOLUTE_ENTRY, PEER_ENTRY]
+        + [f"../../{name}/knowledge/code_graph.db" for name in names]
+    )
+    _, listed = _requirements_for(here, peers=entries)
+    absolute, garbage_warning, gone_warning = listed
+    assert str(garbage) in garbage_warning
+    assert gone_warning == requirement_peers.PEER_ABSENT_WARNING.format(peer=gone)
+
+    with PeerSet(here, _meta(peers=entries)) as peers:
+        assert peers.warnings == []
+        peers.target_state(_implements("outside.db#adder"), _requirement())
+        peers.target_description(PEER_TARGET)
+        for _ in range(2):
+            peers.requirement_links(["screen_total"])
+            peers.target_state(
+                _implements("../../gone/knowledge/code_graph.db#adder"), _requirement()
+            )
+            peers.target_description("../../garbage/knowledge/code_graph.db#adder")
+        warnings = peers.warnings
+
+    assert warnings[0] == absolute
+    assert warnings[1].startswith(f"{outside}: peer file is not a graph we can read")
+    assert warnings[2:] == [garbage_warning, gone_warning]
+    assert peers.warnings == warnings
+
+
+def test_targets_alone_report_no_absolute_entry_warning(here: Path, there: Path) -> None:
+    gone = (here.parent / "gone.db").resolve()
+    with PeerSet(here, _meta(peers=ABSOLUTE_ENTRY)) as peers:
+        peers.target_state(_implements("gone.db#adder"), _requirement())
+        peers.target_fingerprint(_requirement(), PEER_TARGET)
+        peers.target_description(PEER_TARGET)
+        assert peers.warnings == [requirement_peers.PEER_ABSENT_WARNING.format(peer=gone)]
+
+
+@pytest.mark.parametrize("node_ids", [["screen_total"], []])
+def test_requirement_links_put_the_absolute_entry_warnings_first(
+    here: Path, node_ids: list[str]
+) -> None:
+    entries = f"{ABSOLUTE_ENTRY}\nC:/repo/code_graph.db"
+    expected = [
+        requirement_peers.ABSOLUTE_PEER_WARNING.format(entry=entry)
+        for entry in (ABSOLUTE_ENTRY, "C:/repo/code_graph.db")
+    ]
+    gone = (here.parent / "gone.db").resolve()
+    with PeerSet(here, _meta(peers=entries)) as peers:
+        peers.target_description("gone.db#adder")
+        for _ in range(2):
+            peers.requirement_links(node_ids)
+        assert peers.warnings == [
+            *expected,
+            requirement_peers.PEER_ABSENT_WARNING.format(peer=gone),
+        ]
+
+
+def test_a_peer_that_fails_a_node_lookup_warns_once(here: Path) -> None:
+    _unreadable_peers(here)
+    with PeerSet(here) as peers:
+        for target in ("undeclared.db#adder", "undeclared.db#other", "unrelated.db#adder"):
+            assert peers.target_fingerprint(_requirement(), target) == (
+                Resolution.PEER_UNREADABLE,
+                None,
+            )
+        undeclared, unrelated = peers.warnings
+    assert str((here.parent / "undeclared.db").resolve()) in undeclared
+    assert "no such table" in undeclared
+    assert unrelated.endswith("(it has no entity table)")
+
+
+@pytest.mark.parametrize(
+    "error", [sqlite3.OperationalError("unable to open"), PermissionError("denied")]
+)
+def test_a_peer_that_cannot_be_opened_is_not_retried(
+    here: Path, there: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    attempts: list[Path] = []
+
+    def refuse(path: Path) -> sqlite3.Connection:
+        attempts.append(path)
+        raise error
+
+    monkeypatch.setattr(requirement_peers, "_open_read_only", refuse)
+
+    with PeerSet(here, _meta(peers=PEER_ENTRY)) as peers:
+        for _ in range(2):
+            assert peers.requirement_links(["screen_total"]) == {"screen_total": []}
+            assert peers.target_fingerprint(_requirement(), PEER_TARGET) == (
+                Resolution.PEER_UNREADABLE,
+                None,
+            )
+            assert peers.target_description(PEER_TARGET) is None
+        [warning] = peers.warnings
+
+    assert attempts == [there.resolve()]
+    assert str(error) in warning
+
+
+def test_close_closes_every_connection_and_may_be_repeated(
+    here: Path, there: Path, opened: list[tuple[Path, sqlite3.Connection]]
+) -> None:
+    _unreadable_peers(here)
+    peers = PeerSet(here, _meta(peers=PEER_ENTRY))
+    peers.requirement_links(["screen_total"])
+    for target in ("garbage.db#adder", "unrelated.db#adder", "legacy.db#adder"):
+        peers.target_description(target)
+    assert len(opened) == 4
+    peers.close()
+    peers.close()
+    for _, con in opened:
+        _assert_closed(con)
+
+
+def test_a_closed_peer_set_refuses_to_follow_a_peer_and_keeps_its_warnings(
+    here: Path, there: Path, opened: list[tuple[Path, sqlite3.Connection]]
+) -> None:
+    with PeerSet(here, _meta(peers=PEER_ENTRY)) as peers:
+        peers.target_description(PEER_TARGET)
+        peers.target_description("gone.db#adder")
+        warnings = peers.warnings
+    link = _implements(PEER_TARGET)
+    with pytest.raises(RuntimeError, match="closed"):
+        peers.target_state(link, _requirement())
+    with pytest.raises(RuntimeError, match="closed"):
+        peers.target_description("garbage.db#adder")
+    with pytest.raises(RuntimeError, match="closed"):
+        peers.requirement_links(["screen_total"])
+    assert peers.warnings == warnings
+    assert len(opened) == 1
+
+
+def test_leaving_a_with_block_on_an_error_closes_the_connections(
+    here: Path, there: Path, opened: list[tuple[Path, sqlite3.Connection]]
+) -> None:
+    with pytest.raises(KeyError), PeerSet(here) as peers:
+        peers.target_description(PEER_TARGET)
+        raise KeyError("stop")
+    [(_, con)] = opened
+    _assert_closed(con)
+
+
+def test_a_peer_set_writes_nothing_to_a_peer(here: Path, tmp_path: Path) -> None:
+    _unreadable_peers(here)
+    _peer_with_requirements(tmp_path, "there", _requirement("RULE-1", _implements(HERE_TARGET)))
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file()}
+
+    before = snapshot()
+    with PeerSet(here, _meta(peers=f"{PEER_ENTRY}\ngone.db")) as peers:
+        peers.requirement_links(["screen_total"])
+        for name in ("garbage", "unrelated", "legacy", "odd", "undeclared", "gone"):
+            target = f"{name}.db#adder"
+            peers.target_state(_implements(target, "a" * 64), _requirement())
+            peers.target_description(target)
+        peers.target_fingerprint(_requirement(), f"{PEER_ENTRY}#screen_total")
+    assert snapshot() == before
+
+
 # --- imports -----------------------------------------------------------------
 
 
