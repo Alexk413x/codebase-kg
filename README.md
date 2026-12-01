@@ -21,9 +21,10 @@ every session*.
   drifted, including files the push touches. Zero in a repo that is kept current, and releasable
   with an acknowledgement that names the count.
 
-The graph is **descriptive** (a mirror of current code), **source-derived** (never ticket- or
-history-derived), and **point-don't-copy** (references symbols, never pastes code). It is a tool
-that reflects code state to reduce search cost. Nothing more.
+The node map is **descriptive** (a mirror of current code), **source-derived** (never ticket- or
+history-derived), and **point-don't-copy** (references symbols, never pastes code). Optional
+[requirements and known issues](#requirements-and-known-issues) record what the code must do and
+the defects it has. The graph is a tool that reflects code state to reduce search cost. Nothing more.
 
 ## Install
 
@@ -90,6 +91,19 @@ for a worked iOS↔Android slice.
 dates and no account of what changed; that content duplicates git and is the whole reason the
 previous Markdown format needed constant tending. The builder rejects all three.
 
+### Requirements and known issues
+
+A **requirement** states what the code must do and how to prove it. Its links name the nodes that
+implement it (`implemented-by`) and the nodes that test it (`tested-by`). After you check the code,
+`kg_confirm_requirement` stores a fingerprint on each link you confirm. A confirmed link reads
+`suspect` once the requirement or acceptance text, or a file of the linked node, changes.
+
+A **known issue** records a defect the code has today, on the node where it lives. After
+`kg_confirm_known_issue`, the issue reads `recheck` once a file of that node changes.
+
+Both are optional, and no hook blocks on them. See [`SCHEMA.md`](SCHEMA.md) §14 and §15 for the
+tables, states and rules.
+
 ### Authoring
 
 Two ways in, and the size of the change picks between them.
@@ -118,8 +132,8 @@ rule, names it and writes nothing.
 
 ## The tools
 
-Thirteen MCP tools over the graph — seven queries and six targeted writes. Three more read tools
-run from the CLI only, so their definitions cost no context in a session that does not use them.
+Twenty-three MCP tools over the graph — eleven queries and twelve targeted writes. Three more read
+tools run from the CLI only, so their definitions cost no context in a session that does not use them.
 
 | query | answers |
 |---|---|
@@ -130,6 +144,10 @@ run from the CLI only, so their definitions cost no context in a session that do
 | `kg_find_by_kind` | every `ViewModel` / `Service` / `@Entity` |
 | `kg_find_by_link` | which code node(s) point at a node in another committed graph |
 | `kg_find_by_reference` | "this SDK page moved — which code relies on it?" — nodes by the documentation they cite |
+| `kg_requirement` | one requirement, each link with its state, and the nearest similar requirements |
+| `kg_requirements_for` | "what must this code do?" — the requirements a node or file serves, from this graph and its peers |
+| `kg_overlaps` | requirements that read alike (`threshold`, default 0.4), and unconnected nodes that implement the same one |
+| `kg_known_issues` | the recorded defects and their states, for all of the graph or one node or file |
 
 | CLI only | answers |
 |---|---|
@@ -150,14 +168,30 @@ uv run --no-project --quiet "<plugin>/mcp/launch/kg_cli.py" query kg_parity_gaps
 The skills that use them (`validate`, `audit`, `build`, `refresh`, `link`, `query`) allow this
 command, so they need no extra permission.
 
+These read tools also return requirement and known-issue fields:
+
+- `kg_node`: `requirements`, with each link's `kind` and `state`, and `known_issues`.
+- `kg_search`: `requirements` that match the query, beside the node results.
+- `kg_find_by_path`: one `requirements` list for the matched nodes, and `known_issues` on each node.
+- `kg_stats`: `requirements`, with counts by status, origin and link state, `nodes_serving`,
+  `changed_nodes_serving_none`, and `known_issues` counts by state.
+- `kg_validate`: `requirement_issues`, which lists each link in this graph that is not `confirmed`.
+  Only a `broken` link counts against `ok`.
+
 | write | does |
 |---|---|
 | `kg_upsert_node(nodes)` | creates or updates node(s); only the fields you supply change; an unknown key is refused with a did-you-mean hint |
-| `kg_delete_node(ids, dry_run=true, cascade_inbound=false)` | previews the blast radius, then deletes |
+| `kg_delete_node(ids, dry_run=true, cascade_inbound=false)` | previews the blast radius, then deletes; a requirement link or known issue on a node blocks the delete, even with `cascade_inbound` |
 | `kg_add_link(node_id, target, kind)` | points a node at a node in another committed graph; refuses a target that is an absolute path |
 | `kg_remove_link(node_id, target)` | drops one such pointer |
 | `kg_add_reference(node_id, url, kind, title, path, symbol)` | records where a fact the node depends on is documented |
 | `kg_remove_reference(node_id, url, path, symbol)` | drops a node's reference(s) to a url |
+| `kg_upsert_requirement(requirements)` | creates or updates requirement(s); only the fields you supply change; `links` replaces the whole list; returns similar requirements |
+| `kg_delete_requirement(ids, dry_run=true)` | previews, then deletes requirements and their links; the linked nodes stay |
+| `kg_confirm_requirement(id, reason, links)` | records your evidence that the linked code meets the requirement; omit `links` to confirm every link |
+| `kg_upsert_known_issue(known_issues)` | creates or updates known issue(s); only the fields you supply change |
+| `kg_delete_known_issue(ids, dry_run=true)` | previews, then deletes known issues, such as fixed ones |
+| `kg_confirm_known_issue(id, reason)` | records that a defect still exists, which clears `recheck` |
 
 A write runs against a private copy of the file, inside one transaction, and the copy replaces the
 original only after `kg_validate` confirms it introduced no new finding. So a rejected edit leaves
@@ -301,7 +335,8 @@ a file type it never mapped or a description whose code moved underneath it. Upg
 uv run --no-project --quiet "<plugin>/mcp/launch/kg_cli.py" upgrade --covers 'app/src/**/*.kt' --covers '**/*.gradle.kts'
 ```
 
-Every node, anchor and edge is preserved verbatim; the upgrade only adds what v3 can answer.
+Every node, anchor and edge is preserved verbatim. The upgrade writes schema v5, which holds
+requirements and known issues ([`SCHEMA.md`](SCHEMA.md) §14.10).
 `upgrade` refuses a graph with a newer schema than the plugin writes.
 
 A graph built before self-edges were allowed rejects a node that points at itself. Rebuild it with
@@ -402,16 +437,22 @@ Three advisory layers, all pointing at the same fix (`/codebase-kg:refresh`):
   open on any error. It uses the pre-push hook's
   comparison, so both agree on what is stale.
 - **Commit/push checks** (`git-hooks/`): installed per-repo via `/codebase-kg:setup`. They compare
-  the change set against the graph and report three things: source no node covers, deleted files the
-  graph still anchors on, and mapped files whose contents no longer match the digest recorded when
-  the graph was built. That third one is the one that catches ordinary work — a change set is mostly
-  modifications, and a check that reads only additions and deletions is silent through most of the
-  drift. Both also report the **repo-wide** total, which no change set can see: a file that drifts
-  and is never re-derived is named once and then never again. Commit-time is one line and never
-  blocks; push-time blocks on every stale mapped file (`KG_STALE_ACK=<n>`, `SKIP_KG=1` or
-  `--no-verify` to get past it) and passes a push that only deletes refs. A file git renames counts as
-  a deletion of its old path. The block tells you to run `/codebase-kg:refresh`, commit the
-  graph and push again. They're stdlib-only and vendored into the repo, so they run for every clone and CI.
+  the change set against the graph and report three kinds of drift: source no node covers, deleted
+  files the graph still anchors on, and mapped files whose contents no longer match the digest
+  recorded when the graph was built. That third one is the one that catches ordinary work — a change
+  set is mostly modifications, and a check that reads only additions and deletions is silent through
+  most of the drift. Both also report the **repo-wide** total, which no change set can see: a file
+  that drifts and is never re-derived is named once and then never again. Commit-time gives that
+  total one line and never blocks; push-time blocks on every stale mapped file
+  (`KG_STALE_ACK=<n>`, `SKIP_KG=1` or `--no-verify` to get past it) and passes a push that only
+  deletes refs. A file git renames counts as a deletion of its old path. The block tells you to run
+  `/codebase-kg:refresh`, commit the graph and push again. They're stdlib-only and vendored into the
+  repo, so they run for every clone and CI.
+
+Hooks also report [requirements](#requirements-and-known-issues). The commit check and the git
+pre-commit hook list the requirements that the committed or staged files serve. The git pre-push hook
+and the `SessionStart` hook print the number of suspect links. These reports cover only links to nodes
+in the same graph, and none of them blocks.
 
 ### One command per clone
 

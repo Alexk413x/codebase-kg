@@ -71,5 +71,5 @@ The builder is the first gate: it names any node that breaks a rule and writes n
 for the summary.
 
 If `kg_validate` turns up a handful of fixable nodes, edit those nodes in `.kg-export.json` and
-build again. This skill does not use the MCP write tools. Run `rm .kg-export.json` when the
+build again. Do not use the node write tools for these fixes. Run `rm .kg-export.json` when the
 validation is clean.

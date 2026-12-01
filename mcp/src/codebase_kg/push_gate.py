@@ -28,7 +28,7 @@ permissions bypassed.
 The server's environment belongs to whoever started it, so `SKIP_KG` and
 `KG_STALE_ACK` there mean nothing: only the command's own prefix counts.
 
-`kg_hook_allow_write` answers `allow` for the six graph write tools. A graph
+`kg_hook_allow_write` answers `allow` for the twelve graph write tools. A graph
 update changes no code, the graph file is in git, and the refresh the deny asks
 for must not stop at a permission prompt.
 

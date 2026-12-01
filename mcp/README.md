@@ -1,7 +1,7 @@
 # codebase-kg MCP server
 
 A local MCP server over one repo's committed `knowledge/code_graph.db` (see
-[`../SCHEMA.md`](../SCHEMA.md)), exposing **seven typed queries and six targeted writes** — so an
+[`../SCHEMA.md`](../SCHEMA.md)), exposing **eleven typed queries and twelve targeted writes** — so an
 agent answers "where does X live / what depends on it / what diverges from the peer" in one tool
 call instead of re-grepping every session, and fixes one wrong description without regenerating the
 whole artifact.
@@ -14,13 +14,17 @@ with no venv. The tool definitions are fastmcp registrations in `server.py`, a d
 
 | Tool | Returns |
 |---|---|
-| `kg_search(query, kind?)` | Ranked FTS5 search over id / kind / description / anchors. CamelCase identifiers match in split form ("video playback" finds `VideoPlaybackService`). Capped at 10. |
-| `kg_node(id)` | One full node — anchors, description, edges, parity, counterpart, divergence, inbound edges. `did_you_mean` on miss. |
-| `kg_find_by_path(path)` | **Reverse lookup**: which node(s) own a source file, and what connects to them. Accepts a repo-relative path or a bare filename. |
+| `kg_search(query, kind?)` | Ranked FTS5 search over id / kind / description / anchors. CamelCase identifiers match in split form ("video playback" finds `VideoPlaybackService`). Capped at 10. A `requirements` list (`id`, `title`, `status`, `score`), also capped at 10, holds the matching requirements; `kind` does not filter it. |
+| `kg_node(id)` | One full node — anchors, description, edges, parity, counterpart, divergence, inbound edges. `requirements` lists what the node serves (`id`, `title`, `status`, `kind` of link, `state`, and `graph`: `.` or a peer's path), and `known_issues` its defects (`id`, `symptom`, `workaround`, `url`, `state`). `warnings` names what was wrong with each skipped peer. `did_you_mean` on miss. |
+| `kg_find_by_path(path)` | **Reverse lookup**: which node(s) own a source file, and what connects to them. Accepts a repo-relative path or a bare filename. Each node has its `known_issues`; a top-level `requirements` list covers the nodes returned (the `kg_node` fields plus `node`), with `warnings` for skipped peers. |
 | `kg_neighborhood(id, depth=1)` | A node + everything within 1–3 hops, following edges either way, with hop counts. |
 | `kg_find_by_kind(kind)` | All nodes whose free-text `kind` matches (substring). |
 | `kg_find_by_link(target)` | **Reverse lookup across graphs**: which code node(s) point at a node in another committed graph in this repo. |
 | `kg_find_by_reference(query?, kind?)` | **Reverse lookup by documentation**: which node(s) cite a URL or title matching `query`, with the `path` / `symbol` each citation narrows to. |
+| `kg_requirement(id)` | One `requirement` with its text and `state`; its `links` (`kind`, `node` or `target`, `state`, `cleared_reason`, `confirmed`, and the linked node's `description`); up to 5 `similar` requirements; and `warnings`. An unknown id returns `found: false`, `error` and `similar`. |
+| `kg_requirements_for(node_or_path)` | The requirements that a node, or the nodes anchoring a file, serve, from this graph and its peers: `node_ids`, `requirements` (`id`, `title`, `status`, `origin`, `kind`, `node`, `state`, `graph`) and `warnings`. A node id wins over a path. |
+| `kg_overlaps(threshold=0.4)` | `requirement_pairs` (`a`, `b`, `score`) at or above `threshold`, from 0 to 1, and `duplicate_implementations` (`req_id`, `a`, `b`): two nodes with no edge between them that both implement one requirement. A threshold outside the range returns `error`. |
+| `kg_known_issues(node_or_path?)` | `known_issues` for a node or file, or all of them: `id`, `node`, `symptom`, `workaround`, `url`, `state`, `checked_reason`. |
 
 ## CLI-only queries
 
@@ -31,8 +35,8 @@ reads the arguments from stdin only when the argument is `-`; otherwise it never
 | Tool | Returns |
 |---|---|
 | `kg_parity_gaps(status?)` | Nodes flagged `divergent` / `<codebase>-only` — the gap report as a query. |
-| `kg_stats()` | Counts by kind / section / parity, edge and anchor totals, isolated nodes, `generated` date, and `staleness` — the repo-wide count of mapped files that no longer match what the graph was built against, with the nodes that describe them. |
-| `kg_validate()` | Advisory drift check against real source: ungreppable anchors, uncovered source files, counterpart problems. Never blocks. |
+| `kg_stats()` | Counts by kind / section / parity, edge and anchor totals, isolated nodes, `generated` date, and `staleness` — the repo-wide count of mapped files that no longer match what the graph was built against, with the nodes that describe them. `requirements` holds `total`, `by_status`, `by_origin`, `by_link_state`, `nodes_serving`, `changed_nodes_serving_none` (drifted nodes that serve no requirement) and `known_issues` (`total`, `by_state`). |
+| `kg_validate()` | Advisory drift check against real source: ungreppable anchors, uncovered source files, counterpart problems. `requirement_issues` lists each requirement link of this graph that is not `confirmed` (`req_id`, `kind`, `node` or `target`, `state`, `message`, `counts_against_ok`); only a `broken` link counts against `ok`. It does not report known-issue state. Never blocks. |
 
 ## Writes
 
@@ -42,18 +46,27 @@ each tool's description says so, because picking the wrong one is how this surfa
 | Tool | Does |
 |---|---|
 | `kg_upsert_node(nodes)` | Creates or updates node(s). An unknown key is refused with a did-you-mean hint, and the tool schema sets `additionalProperties` to false. Only the keys supplied change; `null` clears a parity field; `anchors` / `edges` / `external_links` / `references` replace the whole list. A file the node anchors with no baseline gets one; `"rebaseline": true` re-hashes the node's files, which clears them for every node anchored there. |
-| `kg_delete_node(ids, dry_run=True, cascade_inbound=False)` | Previews what cascades (anchors, outbound edges, external links, baselines of files no other node anchors) and what blocks (inbound edges, `ON DELETE RESTRICT`), then deletes. |
+| `kg_delete_node(ids, dry_run=True, cascade_inbound=False)` | Previews what cascades (anchors, outbound edges, external links, references, baselines of files no other node anchors) and what blocks (`ON DELETE RESTRICT`), then deletes. Inbound edges block unless `cascade_inbound` is true. Requirement links of this graph and known issues on the node always block. |
 | `kg_add_link(node_id, target, kind='')` | Points a node at `<db-file>#<node-id>` in another committed graph. Refused if `<db-file>` is absolute, or if the peer graph is present and lacks that node. |
 | `kg_remove_link(node_id, target)` | Drops one such pointer; the node is untouched. |
 | `kg_add_reference(node_id, url, kind='', title='', path=None, symbol=None)` | Records where a fact the node depends on is documented. `path` / `symbol` must equal one of the node's anchors, or the write is refused. |
 | `kg_remove_reference(node_id, url, path=None, symbol=None)` | Drops the node's reference(s) to `url`, or only the one with that narrowing. |
+| `kg_upsert_requirement(requirements)` | Creates or updates requirement(s). Keys: `id`, `title`, `requirement`, `acceptance`, `why`, `status`, `gap`, `origin`, `section` and `links` (each a `kind` plus a `node` or a `target`). A new requirement needs `title`, `requirement` and `origin`. Only the keys supplied change; `null` resets an optional one; `links` replaces the whole list, and an unchanged link keeps its fingerprint. Returns the `similar` requirements for each id. |
+| `kg_delete_requirement(ids, dry_run=True)` | Previews the requirements and their links, then deletes them. The linked nodes stay. |
+| `kg_confirm_requirement(id, reason, links=None)` | Stores the current fingerprint and `reason` on the named links (node ids or targets), or on every link. Returns each link's `state_before` and `state_after`. A link that cannot be fingerprinted keeps its stored values; the call is refused when no selected link can be. |
+| `kg_upsert_known_issue(known_issues)` | Creates or updates known issue(s). Keys: `id`, `node`, `symptom`, `workaround` and `url`. A new issue needs `node` and `symptom`. Only the keys supplied change; `null` clears `workaround` and `url`. |
+| `kg_delete_known_issue(ids, dry_run=True)` | Previews the known issues, then deletes them. |
+| `kg_confirm_known_issue(id, reason)` | Records that the defect still exists: stores `reason` and the fingerprint of the node's files. Returns `state_before` and `state_after`. Refused when those files cannot be fingerprinted. |
+
+Only `kg_confirm_requirement` and `kg_confirm_known_issue` write a fingerprint. An upsert, a build
+and an `export` → `build` round trip keep the stored ones.
 
 Three properties, held by `edits.py` and the `edit_*.py` modules behind it:
 
 - **Atomic.** The mutation runs against a private copy of the file inside one transaction, and the
   copy replaces the original only at the very end. A rejected edit leaves the committed graph
   byte-identical — not rolled back, never opened for writing. An accepted edit is rewritten through
-  `writer.build`, so it ends in the bytes of `export` → `build` of the same content.
+  `writer.build`, so it ends in the bytes of a build of the same content at the same schema version.
 - **Validated, not merely constrained.** `kg_validate` — the same function `kg_cli.py query kg_validate` calls — runs
   against the copy, and the write is refused if it introduced a finding the graph did not already
   have. The test is *no new findings*, never *clean*: a real graph carries findings, and demanding
@@ -63,6 +76,21 @@ Three properties, held by `edits.py` and the `edit_*.py` modules behind it:
 
 A node can list itself in `edges`. A graph built before self-edges were allowed refuses one with an
 error that names `kg_cli.py upgrade --force`.
+
+## Schema v5
+
+Schema v5 adds the tables `requirement`, `requirement_link`, `requirement_fts` and `known_issue`
+([`../SCHEMA.md`](../SCHEMA.md) §14 and §15). Requirements are optional: a graph with none is
+complete, and no hook blocks a commit or a push on them.
+
+v3 and v4 graphs open unchanged, and have no requirements or known issues to report. A graph becomes
+v5 through any one of these (SCHEMA.md §14.10):
+
+- `kg_cli.py upgrade`
+- any `export` → `build`
+- the first requirement or known issue written with a write tool
+
+A reference written to a v3 graph moves it to v4, not v5.
 
 ## CLIs
 
@@ -80,7 +108,8 @@ rm .kg-export.json                                                        # a sn
 `migrate` stops when its output file exists. Pass `--force` to overwrite it, or `-o` to write elsewhere.
 `upgrade` brings an older graph to the current schema in place; it refuses a graph from a newer schema.
 
-`export` → `build` with no edits is byte-identical, so a no-op refresh leaves the git diff empty.
+On a graph at the current schema, `export` → `build` with no edits is byte-identical, so a no-op
+refresh leaves the git diff empty.
 
 ## How it runs
 
@@ -284,13 +313,13 @@ server was running.
 
 | Module | Role |
 |---|---|
-| `schema.py` | The DDL. Constraints make dangling edges, duplicate ids, inconsistent parity and line-number anchors unwritable. |
-| `models.py` | `Node` / `Anchor` / `Meta` dataclasses — the write shape. |
+| `schema.py` | The DDL, the schema versions and the probes for tables an older graph lacks. Constraints make dangling edges, duplicate ids, inconsistent parity and line-number anchors unwritable. |
+| `models.py` | The dataclasses that mirror the tables, such as `Node`, `Anchor`, `Meta`, `Requirement`, `RequirementLink` and `KnownIssue` — the write shape. |
 | `codec.py` | The JSON interchange shape shared by `build` and `export`. |
 | `coverage.py` | Declared coverage: the `covers` and `exempt` patterns and the check against them. |
-| `staleness.py` | The one comparison that decides whether a mapped file has drifted. |
+| `staleness.py` | The one comparison that decides whether a mapped file has drifted, and the requirement and known-issue fingerprints and states built on the same file digest. |
 | `links.py` | Cross-graph links: target parsing, the refusal of absolute targets, resolution against the peer graph. |
-| `clean.py` | The `description` contract (no ticket refs, dates or change narrative) and its scrubber. |
+| `clean.py` | The text contract (no ticket refs, dates or change narrative) for `description`, requirement text and a known issue's `symptom`, and the description scrubber. |
 | `writer.py` | Transactional, deterministic build. Validates first; writes to a temp file and renames. |
 | `store.py` | `CodeGraph` — read-only query facade over one connection. |
 | `server.py` | The fastmcp tool definitions `catalog.json` is generated from. Dev only: nothing at runtime imports it. |
@@ -305,13 +334,18 @@ server was running.
 | `control.py` | `kg_cli.py server status`, `start`, `stop`, `sessions`, `register` and `unregister`. |
 | `shim.py` | What stdio clients launch: finds or starts the shared server and relays the session to it. Stdlib only. It also holds the HTTP port, token and `/health` helpers that the hooks and `kg_headers.py` load by path. |
 | `slipspace/bridge.py` | The stdio-to-HTTP bridge, and the translation for stdio clients that open with `initialize`. It imports nothing from the package, so it can move to a shared repository. |
-| `commit_check.py` | The hook endpoint `kg_hook_commit_check`: what the commits a command just made left out of the graph. |
-| `tools.py` | The read-only queries the MCP tools wrap. |
+| `commit_check.py` | The hook endpoint `kg_hook_commit_check`: what the commits a command just made left out of the graph, and the requirements the committed files serve. |
+| `tools.py` | The read-only graph queries, `kg_stats` and `kg_validate` included. Their requirement and known-issue fields come from `requirement_tools.py`. |
+| `requirement_tools.py` | The read-only requirement and known-issue queries, and the fields, counts and findings `tools.py` adds to its results. |
+| `requirement_peers.py` | Requirement links across graphs, read-only: this graph's `target` links, and the peer links that name its nodes. |
+| `overlap.py` | Similar requirements and duplicate implementations. |
 | `edits.py` | The targeted-write facade. It re-exports the tools from the `edit_*.py` modules. |
 | `edit_core.py` | The edit engine: copy, mutate in one transaction, validate, rebuild canonically through `writer.build` — or discard, leaving the committed file byte-identical. |
-| `edit_nodes.py` | Node reads, patch parsing and `upsert_node`. |
+| `edit_nodes.py` | Node reads, patch parsing, `upsert_node` and helpers the other edit modules share. |
 | `edit_delete.py` | `delete_node` and the impact preview. |
 | `edit_links.py` | `add_link`, `remove_link`, `add_reference` and `remove_reference`. |
+| `edit_requirements.py` | `upsert_requirement`, `delete_requirement` and `confirm_requirement`. |
+| `edit_known_issues.py` | `upsert_known_issue`, `delete_known_issue` and `confirm_known_issue`. |
 | `build.py` / `export.py` | `kg_cli.py build` and `export`: authored JSON to a graph, and back. |
 | `migrate.py` / `markdown.py` | `kg_cli.py migrate` and the pre-0.2 markdown parser it uses. **Migration only** — nothing on the query path imports them. |
 | `upgrade.py` | `kg_cli.py upgrade`: in-place schema upgrade. |

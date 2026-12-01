@@ -88,6 +88,10 @@ When you already have a more specific handle, go straight to it:
 | a category ("every ViewModel", "every migration") | `kg_find_by_kind` |
 | a node in a paired repo's graph | `kg_find_by_link` |
 | a platform API, spec or doc URL that moved | `kg_find_by_reference` |
+| a node id or file path, and "why does this code exist" | `kg_requirements_for`, then `kg_requirement` |
+| a requirement id, and "what does it cover" | `kg_requirement` |
+| a node or file you are about to build on | `kg_known_issues` |
+| a suspicion that requirements or code duplicate each other | `kg_overlaps` |
 | no idea of the shape of the repo | `kg_stats` first — sections and kinds are the table of contents (see below) |
 
 `kg_stats` runs through the CLI, not MCP, and prints JSON:
@@ -109,13 +113,57 @@ is a finding.
 Cite the anchors you actually read. Where you are repeating a node description without having opened
 the file, say so — that is the difference between "the map says" and "the code does".
 
+## Requirements and known issues
+
+A graph can also record what the code must do (requirements) and the defects it has today (known
+issues).
+
+### Read a requirement
+
+To find an id, start from the code with `kg_requirements_for(node_or_path)`, where an empty
+`node_ids` means the graph maps no node there. From a concept, use `kg_search`, which returns a
+`requirements` list beside the node results.
+
+`kg_requirement(id)` then returns:
+
+- the full rule text: `requirement`, `acceptance` and `why`;
+- `status` and `gap`, which say how much of the requirement the code meets;
+- each link with its `kind` (`implemented-by` or `tested-by`), its `state`, and the linked node's
+  `description`.
+
+A row whose `graph` is not `.` comes from a peer graph, which the MCP `kg_requirement` does not
+read. Pass that path to the CLI:
+`uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" query --graph '<path>' kg_requirement '{"id": "<id>"}'`.
+
+### Before you build on a node
+
+Call `kg_known_issues(node_or_path)`; `kg_node` and `kg_find_by_path` also return `known_issues`.
+The state `checked` means the node's files are unchanged since someone confirmed the defect.
+`recheck` means they changed since then, so verify in source. `unchecked` and `unverifiable` issues
+need the same check.
+
+### Read the states
+
+- A link is `confirmed`, `suspect`, `unconfirmed`, `unverifiable` or `broken`. A requirement takes
+  the worst state of its links, or `unlinked` when it has none.
+- Only `confirmed` means someone checked the current code. Read `state`, not the `confirmed` flag on
+  a link, which stays true after the link turns `suspect`.
+- `origin: inferred` means an agent derived the requirement from code. It describes current behaviour,
+  not stated intent. `stated` means a person stated it.
+- A `confirmed` link does not replace reading the source for a claim about behaviour.
+
+Requirements and known issues are optional. No rows is a normal answer, including on an older graph,
+and not a hole in the map. Say that the graph records none; do not invent a reason the code exists.
+
 ## Report a stale map
 
 Anything you hit along the way is worth one line at the end:
 
 - an anchor whose symbol is no longer in the file, or whose file is gone;
 - a description that no longer matches what you read;
-- a file with no node at all.
+- a file with no node at all;
+- a `suspect` or `broken` requirement link;
+- a known issue in `recheck`, or one the source no longer bears out.
 
 Point at `/codebase-kg:refresh` for the fix, `/codebase-kg:validate` for a full deterministic sweep.
 Do not fix the graph from inside this skill — this one only reads.
@@ -126,4 +174,4 @@ Do not fix the graph from inside this skill — this one only reads.
   `path#Symbol`; the reader has the repo.
 - **Do not treat the graph as the last word on behavior.** It is a snapshot. Every behavioral claim
   in your answer traces to a file you opened in this session.
-- **Do not refresh, upsert, or delete anything.** This skill has no write tools on purpose.
+- **Do not refresh, upsert, confirm, or delete anything.** This skill has no write tools on purpose.
