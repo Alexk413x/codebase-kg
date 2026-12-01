@@ -248,7 +248,9 @@ def ensure_requirement_tables(conn: sqlite3.Connection) -> list[str]:
     created: list[str] = []
     # Not `executescript`: it commits the caller's open transaction.
     for statement in _statements(REQUIREMENT_DDL + KNOWN_ISSUE_DDL):
-        kind, name = _CREATED_OBJECT.match(statement).groups()
+        match = _CREATED_OBJECT.match(statement)
+        assert match is not None
+        kind, name = match.groups()
         if name in present:
             continue
         conn.execute(statement)

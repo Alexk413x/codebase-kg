@@ -154,7 +154,7 @@ def kg_node(graph: CodeGraph, id: str, repo_root: str | None = None) -> dict[str
     n = graph.node(id)
     if n is None:
         return {"found": False, "id": id, "did_you_mean": graph.similar_ids(id)}
-    out = n.to_dict()
+    out: dict[str, Any] = n.to_dict()
     out["found"] = True
     out["inbound_edges"] = graph.inbound(id)
     base = _resolve_source_base(graph, repo_root)

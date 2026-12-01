@@ -138,7 +138,7 @@ def upsert_known_issue(
 
     def mutate(conn: sqlite3.Connection) -> list[Change]:
         changes = edit_nodes.ensure_requirement_tables(conn)
-        for issue_id, patch in zip(ids, patches, strict=True):
+        for issue_id, patch in zip(ids, patches):
             current = _find(conn, issue_id)
             issue = _merged(current, issue_id, patch)
             _node_of(conn, issue)
@@ -153,7 +153,7 @@ def _all_existing(conn: sqlite3.Connection, ids: list[str]) -> list[KnownIssue]:
     missing = [issue_id for issue_id, issue in found.items() if issue is None]
     if missing:
         raise EditError(f"no such known issue: {', '.join(missing)}. Nothing was deleted.")
-    return list(found.values())
+    return [issue for issue in found.values() if issue is not None]
 
 
 def _preview(path: Path, ids: list[str]) -> dict[str, Any]:

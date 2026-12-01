@@ -23,10 +23,12 @@ from codebase_kg.writer import build
 FIX = Path(__file__).resolve().parent / "fixtures"
 
 # fastmcp, the dev dependency behind these modules, needs Python 3.11+ (pyproject.toml), so on a
-# 3.9 interpreter they are not collected. Nothing else in the suite imports it.
+# 3.9 interpreter they are not collected. Nothing else in the suite imports it, except
+# pydantic (fastmcp's dependency) in test_core_validate.py.
 collect_ignore = [] if importlib.util.find_spec("fastmcp") else [
     "test_catalog.py", "test_http_battery.py", "test_http_server.py",
     "test_pool.py", "test_server.py", "test_shared_server.py", "test_sessions.py",
+    "test_core_validate.py", "test_server_requirements.py",
 ]
 
 # Every server a test starts inherits this, so none takes the real HTTP port 47821.

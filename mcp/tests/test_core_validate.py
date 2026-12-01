@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Optional
 
 import pytest
 from codebase_kg import core
@@ -119,7 +119,7 @@ def test_a_value_decoded_from_json_matches_pydantic(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize("value", VALUES, ids=_label)
 def test_an_optional_number_matches_pydantic(monkeypatch: pytest.MonkeyPatch, value: Any) -> None:
-    assert _outcome(monkeypatch, OPTIONAL, value) == _pydantic(float | None, value)
+    assert _outcome(monkeypatch, OPTIONAL, value) == _pydantic(Optional[float], value)
 
 
 @pytest.mark.parametrize(

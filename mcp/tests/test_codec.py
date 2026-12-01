@@ -448,7 +448,7 @@ def test_rows_come_before_sources_in_the_document() -> None:
 
 
 @pytest.mark.parametrize("empty", [None, []])
-def test_no_arrays_are_emitted_without_rows(empty: list[object] | None) -> None:
+def test_no_arrays_are_emitted_without_rows(empty: Any) -> None:
     meta, nodes = _meta_and_nodes()
     doc = codec.to_dict(meta, nodes, None, empty, empty)
     assert doc == codec.to_dict(meta, nodes)

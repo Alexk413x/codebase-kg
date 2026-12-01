@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from . import links
-from .requirement_peers import PeerSet
 from .edit_core import Change, EditError, apply
 from .edit_nodes import prune_sources
+from .requirement_peers import PeerSet
 from .schema import (
     KNOWN_ISSUE_TABLE,
     REFERENCE_TABLE,

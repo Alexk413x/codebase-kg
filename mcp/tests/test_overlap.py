@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from codebase_kg import overlap
@@ -240,8 +240,12 @@ def test_nearest_answers_a_very_long_input(graph: Builder) -> None:
     conn = graph(RANKED)
     filler = " ".join(f"filler{i}" for i in range(5000))
     found = nearest(conn, "upload queue retries", filler)
-    assert sorted(r["id"] for r in found) == ["A", "B", "C"]
-    assert all(r["score"] > 0 for r in found)
+    assert sorted(str(r["id"]) for r in found) == ["A", "B", "C"]
+    assert all(cast(float, r["score"]) > 0 for r in found)
+
+
+def _failing(conn: sqlite3.Connection, needle: str, error: Exception) -> sqlite3.Connection:
+    return cast(sqlite3.Connection, _FailingConnection(conn, needle, error))
 
 
 class _FailingConnection:
@@ -259,7 +263,7 @@ class _FailingConnection:
 
 
 def test_nearest_is_empty_when_the_match_query_fails(graph: Builder) -> None:
-    conn = _FailingConnection(graph(RANKED), "MATCH", sqlite3.OperationalError("too large"))
+    conn = _failing(graph(RANKED), "MATCH", sqlite3.OperationalError("too large"))
     assert nearest(conn, "upload", "queue") == []
 
 
@@ -272,7 +276,7 @@ def test_nearest_is_empty_when_the_match_query_fails(graph: Builder) -> None:
     ],
 )
 def test_nearest_raises_other_errors(graph: Builder, needle: str, error: Exception) -> None:
-    conn = _FailingConnection(graph(RANKED), needle, error)
+    conn = _failing(graph(RANKED), needle, error)
     with pytest.raises(type(error)):
         nearest(conn, "upload", "queue")
 

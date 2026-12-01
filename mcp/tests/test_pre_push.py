@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from codebase_kg import staleness, upgrade
@@ -835,8 +836,8 @@ def _requirement(requirement_id: str, *links: ModelLink) -> Requirement:
     )
 
 
-def _hook_link(**fields: object) -> g.RequirementLink:
-    values: dict[str, object] = {
+def _hook_link(**fields: Any) -> g.RequirementLink:
+    values: dict[str, Any] = {
         "requirement_id": "R-1",
         "title": "Title",
         "requirement": "Must.",

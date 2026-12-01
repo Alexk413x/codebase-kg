@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
 from codebase_kg import build as build_cli
-from codebase_kg import export, writer
+from codebase_kg import export
 
 SHA_A = "0123456789abcdef" * 4
 SHA_B = "fedcba9876543210" * 4
@@ -354,8 +356,8 @@ def test_a_refusal_that_names_no_row_kind_says_row(
 
     source = _write_json(repo, _full_doc())
     out = repo / "knowledge" / "code_graph.db"
-    monkeypatch.setattr(writer.os, "replace", locked)
-    monkeypatch.setattr(writer.time, "sleep", lambda _: None)
+    monkeypatch.setattr(os, "replace", locked)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
     assert build_cli.main([str(source), "-o", str(out)]) == 1
 

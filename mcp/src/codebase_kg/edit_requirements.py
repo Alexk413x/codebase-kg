@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import closing
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -93,7 +93,9 @@ def _row_change(
 
 
 def _changes(before: Requirement | None, after: Requirement | None) -> list[Change]:
-    req_id = (after or before).id
+    present = after or before
+    assert present is not None
+    req_id = present.id
     changes = _row_change(
         REQUIREMENT_TABLE,
         req_id,
@@ -281,11 +283,12 @@ def _citations(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, Any]]
     gone = set(ids)
     requirements = export.read_requirements(conn)
     known = {r.id for r in requirements}
-    texts = [
+    texts: list[tuple[str, str, Callable[[Collection[str]], list[str]]]] = [
         ("requirement", r.id, lambda k, r=r: clean.requirement_problems(r, k))
         for r in requirements
         if r.id not in gone
-    ] + [
+    ]
+    texts += [
         ("known_issue", i.id, lambda k, i=i: clean.known_issue_problems(i, k))
         for i in export.read_known_issues(conn)
     ]

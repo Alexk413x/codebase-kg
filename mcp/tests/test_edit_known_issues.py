@@ -69,7 +69,7 @@ def _query(db: Path, sql: str) -> list[tuple]:
 def _rows(db: Path) -> list[dict[str, Any]]:
     names = ("id", *COLUMNS)
     found = _query(db, f"SELECT {', '.join(names)} FROM known_issue ORDER BY id")
-    return [dict(zip(names, row, strict=True)) for row in found]
+    return [dict(zip(names, row)) for row in found]
 
 
 def _version(db: Path) -> str:
@@ -266,7 +266,8 @@ def test_upsert_refuses_a_bad_value(db: Path, patch: dict[str, Any], match: str)
 
 
 def test_upsert_refuses_a_patch_that_is_not_an_object(db: Path) -> None:
-    _refuses(db, lambda: upsert_known_issue(db, ["KI-1"]), "must be an object")
+    not_objects: Any = ["KI-1"]
+    _refuses(db, lambda: upsert_known_issue(db, not_objects), "must be an object")
 
 
 @pytest.mark.parametrize("column", ["symptom", "node"])

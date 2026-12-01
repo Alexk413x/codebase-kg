@@ -373,7 +373,7 @@ def test_read_graph_returns_the_requirement_and_known_issue_rows(tmp_path: Path)
     assert graph.known_issues == _known_issues()
     expected = _requirements()
     assert [r.id for r in graph.requirements] == [r.id for r in expected]
-    for got, want in zip(graph.requirements, expected, strict=True):
+    for got, want in zip(graph.requirements, expected):
         assert dataclasses.replace(got, links=[]) == dataclasses.replace(want, links=[])
         assert sorted(got.links, key=repr) == sorted(want.links, key=repr)
 

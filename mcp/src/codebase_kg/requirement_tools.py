@@ -444,10 +444,10 @@ def requirement_stats(
     source_base: Path | None = _NOT_PASSED,
 ) -> dict[str, Any]:
     """Requirement, link and known-issue counts; every key is present."""
-    by_status = dict.fromkeys(("planned", "partial", "done"), 0)
-    by_origin = dict.fromkeys(("stated", "inferred"), 0)
-    by_link_state = dict.fromkeys(_LINK_STATES, 0)
-    by_issue_state = dict.fromkeys(_ISSUE_STATES, 0)
+    by_status: dict[str, int] = dict.fromkeys(("planned", "partial", "done"), 0)
+    by_origin: dict[str, int] = dict.fromkeys(("stated", "inferred"), 0)
+    by_link_state: dict[str, int] = dict.fromkeys(_LINK_STATES, 0)
+    by_issue_state: dict[str, int] = dict.fromkeys(_ISSUE_STATES, 0)
     serving: set[str] = set()
     unserved_changes = 0
     with _session(graph, repo_root, source_base) as session:

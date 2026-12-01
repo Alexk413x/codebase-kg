@@ -415,16 +415,17 @@ def insert_requirements(conn: sqlite3.Connection, requirements: Iterable[Require
             for r in ordered
         ],
     )
-    link_rows = [
+    link_rows: list[tuple[str, str, str | None, str | None, str | None, str]] = [
         (r.id, x.kind, x.node_id, _stored_target(x), x.fingerprint, x.cleared_reason)
         for r in ordered
         for x in r.links
     ]
+    link_rows.sort(key=lambda row: (row[0], row[1], row[2] or "", row[3] or ""))
     conn.executemany(
         f"INSERT INTO {REQUIREMENT_LINK_TABLE}"
         " (req_id, kind, node_id, target, fingerprint, cleared_reason)"
         " VALUES (?, ?, ?, ?, ?, ?)",
-        sorted(link_rows, key=lambda row: (row[0], row[1], row[2] or "", row[3] or "")),
+        link_rows,
     )
     conn.executemany(
         f"INSERT INTO {REQUIREMENT_FTS_TABLE} (req_id, text) VALUES (?, ?)",

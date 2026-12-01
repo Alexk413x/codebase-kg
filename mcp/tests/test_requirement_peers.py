@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from codebase_kg import links, requirement_peers, staleness, tools
+from codebase_kg import links, requirement_peers, staleness, tools, writer
 from codebase_kg.links import ExternalLink, Resolution
 from codebase_kg.models import Anchor, Meta, Node, Requirement, RequirementLink
 from codebase_kg.requirement_peers import PeerRequirementLink
@@ -799,7 +799,7 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, sqlite3.Connecti
 @pytest.fixture
 def hashed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     seen: list[Path] = []
-    real_sha = staleness.file_sha
+    real_sha = writer.file_sha
 
     def recording_sha(path: Path) -> str | None:
         seen.append(path)

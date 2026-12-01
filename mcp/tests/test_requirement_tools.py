@@ -18,6 +18,7 @@ from codebase_kg import (
     requirement_tools,
     staleness,
     store,
+    writer,
 )
 from codebase_kg.links import ExternalLink
 from codebase_kg.models import (
@@ -264,7 +265,7 @@ def opens(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, sqlite3.Connectio
 @pytest.fixture
 def hashed(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
     seen: Counter[str] = Counter()
-    real = staleness.file_sha
+    real = writer.file_sha
 
     def counting(path: Path) -> str | None:
         seen[str(path)] += 1

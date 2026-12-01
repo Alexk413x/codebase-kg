@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import FrozenInstanceError, fields
+from typing import Any
 
 import pytest
 from codebase_kg.models import (
@@ -91,7 +92,7 @@ def test_positional_order_matches_the_contract() -> None:
 
 
 def test_requirement_from_row(conn: sqlite3.Connection) -> None:
-    values = {
+    values: dict[str, Any] = {
         "id": "RULE-66", "title": "Recovery keeps the data",
         "requirement": "A lost run returns by Back.", "acceptance": "test_replay passes",
         "why": "Data loss.", "status": "partial", "gap": "Relaunch path.",
@@ -99,12 +100,12 @@ def test_requirement_from_row(conn: sqlite3.Connection) -> None:
     }
     row = stored_row(conn, "requirement", REQUIREMENT_COLUMNS, values)
     loaded = Requirement.from_row(row)
-    assert loaded == Requirement(**values)  # type: ignore[arg-type]
+    assert loaded == Requirement(**values)
     assert loaded.links == []
 
 
 def test_requirement_from_row_takes_links(conn: sqlite3.Connection) -> None:
-    values = dict.fromkeys(REQUIREMENT_COLUMNS, "")
+    values: dict[str, object] = dict.fromkeys(REQUIREMENT_COLUMNS, "")
     values.update(id="R1", title="T", requirement="Must hold.", status="done", origin="stated")
     row = stored_row(conn, "requirement", REQUIREMENT_COLUMNS, values)
     links = [link()]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -463,7 +463,7 @@ def test_ensure_raises_on_a_read_only_connection(v4: sqlite3.Connection) -> None
 @pytest.mark.parametrize(
     "probe", [ensure_requirement_tables, has_requirement_table, has_known_issue_table]
 )
-def test_a_closed_connection_raises(probe: object) -> None:
+def test_a_closed_connection_raises(probe: Callable[[sqlite3.Connection], object]) -> None:
     closed = sqlite3.connect(":memory:")
     closed.close()
     with pytest.raises(sqlite3.ProgrammingError):

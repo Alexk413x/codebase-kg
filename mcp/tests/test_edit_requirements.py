@@ -18,7 +18,14 @@ from codebase_kg import (
     writer,
 )
 from codebase_kg.edit_core import EditError
-from codebase_kg.models import Anchor, KnownIssue, Meta, Node, Requirement, RequirementLink
+from codebase_kg.models import (
+    Anchor,
+    KnownIssue,
+    Meta,
+    Node,
+    Requirement,
+    RequirementLink,
+)
 
 STORED = "a" * 64
 REQUIREMENT_TABLES = {"requirement", "requirement_link", "requirement_fts", "known_issue"}

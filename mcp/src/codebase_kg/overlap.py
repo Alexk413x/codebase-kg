@@ -80,13 +80,13 @@ def nearest(
     except sqlite3.OperationalError:
         # Covers a graph without `requirement_fts` and a query SQLite refuses.
         return []
-    found: list[dict[str, object]] = []
+    scored: list[tuple[float, str, str]] = []
     for row in rows:
         score = jaccard(query, _requirement_tokens(row[1], row[2]))
         if score > 0:
-            found.append({"id": row[0], "title": row[1], "score": round(score, 4)})
-    found.sort(key=lambda hit: (-hit["score"], hit["id"]))
-    return found[:limit]
+            scored.append((round(score, 4), row[0], row[1]))
+    scored.sort(key=lambda hit: (-hit[0], hit[1]))
+    return [{"id": id_, "title": title, "score": score} for score, id_, title in scored[:limit]]
 
 
 def requirement_pairs(
@@ -99,13 +99,13 @@ def requirement_pairs(
         f"SELECT id, title, requirement FROM {REQUIREMENT_TABLE} ORDER BY id"
     ).fetchall()
     sets = [(row[0], _requirement_tokens(row[1], row[2])) for row in rows]
-    pairs: list[dict[str, object]] = []
+    pairs: list[tuple[float, str, str]] = []
     for (a, left), (b, right) in combinations(sets, 2):
         score = jaccard(left, right)
         if score >= threshold:
-            pairs.append({"a": a, "b": b, "score": round(score, 4)})
-    pairs.sort(key=lambda pair: (-pair["score"], pair["a"], pair["b"]))
-    return pairs
+            pairs.append((round(score, 4), a, b))
+    pairs.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
+    return [{"a": a, "b": b, "score": score} for score, a, b in pairs]
 
 
 def duplicate_implementations(conn: sqlite3.Connection) -> list[dict[str, str]]:
