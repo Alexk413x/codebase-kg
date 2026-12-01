@@ -13,6 +13,7 @@ bottom prove nothing about parity moved.
 
 from __future__ import annotations
 
+import ast
 import sqlite3
 from pathlib import Path
 
@@ -98,6 +99,57 @@ def test_the_table_is_part_of_this_graphs_schema() -> None:
     # `target`, which is not the leading key column. Without the index it scans.
     assert "external_link_target" in names
     con.close()
+
+
+def _own_package_imports(source: str) -> list[str]:
+    """Every import in `source`, at any depth, that needs the codebase_kg package."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level or module.split(".")[0] == "codebase_kg":
+                found.append("." * node.level + module)
+        elif isinstance(node, ast.Import):
+            found += [a.name for a in node.names if a.name.split(".")[0] == "codebase_kg"]
+    return found
+
+
+def test_this_copy_imports_nothing_from_its_own_package() -> None:
+    """Another graph copies `links.py` alone (SCHEMA.md §12)."""
+    source = Path(links.__file__).read_text(encoding="utf-8")
+    assert _own_package_imports(source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from .models import Meta",
+        "from . import export",
+        "from ..codebase_kg import models",
+        "import codebase_kg",
+        "import codebase_kg.models",
+        "import sqlite3, codebase_kg.schema as schema",
+        "from codebase_kg import schema",
+        "from codebase_kg.models import Meta",
+        "def f():\n    from . import staleness",
+        "if TYPE_CHECKING:\n    from .models import Meta",
+    ],
+)
+def test_the_import_check_reports_each_forbidden_form(source: str) -> None:
+    assert len(_own_package_imports(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from __future__ import annotations",
+        "import sqlite3",
+        "from collections.abc import Iterable",
+        "import codebase_kg_other",
+    ],
+)
+def test_the_import_check_allows_other_modules(source: str) -> None:
+    assert _own_package_imports(source) == []
 
 
 # --- the table's own constraints ----------------------------------------------
