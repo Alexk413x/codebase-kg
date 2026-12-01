@@ -155,13 +155,18 @@ def _assert_untouched(db: Path, before: bytes) -> None:
     assert sorted(p.name for p in db.parent.iterdir()) == [db.name, "peer.db"]
 
 
+def _target_state(link: Any, requirement: Any, db: Path) -> str:
+    with requirement_peers.PeerSet(db) as peers:
+        return peers.target_state(link, requirement)
+
+
 def _link_issues(db: Path) -> list[dict[str, Any]]:
     graph = upgrade.read_graph(db)
     local = staleness.local_link_states(graph, db.parent.parent / "src")
     issues = []
     for requirement in graph.requirements:
         states = local.get(requirement.id, []) + [
-            (link, requirement_peers.target_link_state(link, requirement, db))
+            (link, _target_state(link, requirement, db))
             for link in requirement.links
             if link.target is not None
         ]
@@ -176,7 +181,7 @@ def _link_issues(db: Path) -> list[dict[str, Any]]:
                     end: link.node_id or link.target,
                     "state": state,
                     "message": f"the link is {state}",
-                    "counts_against_ok": state == "broken",
+                    "severity": "error" if state == "broken" else "warning",
                 }
             )
     return issues
@@ -191,7 +196,7 @@ def reported_issues(monkeypatch: pytest.MonkeyPatch) -> None:
         report = real(graph, *args, **kwargs)
         if "requirement_issues" not in report:
             report["requirement_issues"] = _link_issues(graph.path)
-            broken = any(i["counts_against_ok"] for i in report["requirement_issues"])
+            broken = any(i["severity"] == "error" for i in report["requirement_issues"])
             report["ok"] = report["ok"] and not broken
         return report
 
@@ -625,7 +630,7 @@ def test_a_text_edit_turns_confirmed_links_suspect_and_still_writes(
     local = _link(db, "a")
     assert staleness.link_state(local.fingerprint, _current(db, "a")) == "suspect"
     remote = _link(db, "peer.db#p")
-    assert requirement_peers.target_link_state(remote, stored, db) == "suspect"
+    assert _target_state(remote, stored, db) == "suspect"
 
 
 def test_a_new_validation_finding_refuses_the_upsert(
@@ -962,7 +967,8 @@ def test_confirm_fingerprints_every_link_and_reports_each_state(tmp_path: Path) 
     assert local.cleared_reason == "the total test passes"
     stored = _stored(db)
     assert stored is not None
-    _, peer_current = requirement_peers.target_fingerprint(stored, "peer.db#p", db)
+    with requirement_peers.PeerSet(db) as peers:
+        _, peer_current = peers.target_fingerprint(stored, "peer.db#p")
     assert _link(db, "peer.db#p").fingerprint == peer_current
     assert _changes(result, "requirement_link")["RULE-1 implemented-by a"] == (
         "updated",

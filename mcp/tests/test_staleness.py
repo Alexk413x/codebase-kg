@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codebase_kg import codec, tools
+from codebase_kg import codec, staleness, tools
 from codebase_kg.models import Anchor, Meta, Node
 from codebase_kg.store import CodeGraph
 from codebase_kg.writer import build
@@ -106,7 +106,8 @@ def test_a_rebuild_does_not_silently_rebless_unverified_nodes(tmp_path: Path) ->
         doc = codec.to_dict(g.meta, g.all_nodes(), g.sources())
     finally:
         g.close()
-    meta, nodes, sources = codec.from_dict(doc)
+    decoded = codec.decode(doc)
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     build(db, meta, nodes, source_root=base, sources=sources)
 
     changed = _validate(db, base)["changed_since_built"]
@@ -159,3 +160,11 @@ def test_hashing_keeps_the_build_byte_identical(tmp_path: Path) -> None:
     first = db.read_bytes()
     build(db, _meta(), _nodes(), source_root=base)
     assert db.read_bytes() == first
+
+
+def test_every_digest_needs_a_digest_for_each_path() -> None:
+    digests = {"a.py": "1" * 64, "b.py": None}
+    assert staleness.every_digest(["a.py"], digests) == {"a.py": "1" * 64}
+    assert staleness.every_digest(["a.py", "b.py"], digests) is None
+    assert staleness.every_digest(["a.py", "c.py"], digests) is None
+    assert staleness.every_digest([], digests) == {}

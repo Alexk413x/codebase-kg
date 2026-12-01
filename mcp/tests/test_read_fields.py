@@ -343,11 +343,12 @@ def _shared_file_graph(base: Path, node_ids: tuple[str, ...], path: str) -> Path
 
 def test_find_by_path_rows_match_the_per_node_helpers(graph: CodeGraph) -> None:
     out = tools.kg_find_by_path(graph, "adder.py")
-    rows, warnings = requirement_tools.node_requirements(graph, "adder")
+    fields, warnings = requirement_tools.node_fields(graph, ["adder"])
+    rows = fields["adder"]["requirements"]
 
     assert out["requirements"] == [{**row, "node": "adder"} for row in rows]
     assert [list(row) for row in out["requirements"]] == [[*row, "node"] for row in rows]
-    assert out["nodes"][0]["known_issues"] == requirement_tools.node_known_issues(graph, "adder")
+    assert out["nodes"][0]["known_issues"] == fields["adder"]["known_issues"]
     assert out["warnings"] == warnings
 
 
@@ -422,7 +423,7 @@ def test_validate_known_issue_recheck_leaves_ok_true(graph: CodeGraph) -> None:
 def test_validate_a_broken_link_turns_ok_false(broken_graph: CodeGraph) -> None:
     report = tools.kg_validate(broken_graph)
 
-    broken = [i for i in report["requirement_issues"] if i["counts_against_ok"]]
+    broken = [i for i in report["requirement_issues"] if i["severity"] == "error"]
     assert [(i["req_id"], i["state"]) for i in broken] == [("RULE-3", "broken")]
     assert report["ok"] is False
 
@@ -442,7 +443,7 @@ def test_validate_issues_are_capped_for_the_tool(graph: CodeGraph) -> None:
 
 def test_validate_cap_keeps_the_issue_that_turns_ok_false(broken_graph: CodeGraph) -> None:
     report = tools.kg_validate(broken_graph)
-    assert report["requirement_issues"][0]["counts_against_ok"] is False
+    assert report["requirement_issues"][0]["severity"] == "warning"
 
     capped = tools.cap_issues(report, 2)
 
@@ -469,7 +470,7 @@ def test_unreachable_sources_do_not_break_the_read_tools(tmp_path: Path) -> None
     assert {i["state"] for i in node["known_issues"]} == {"unverifiable"}
     assert stats["staleness"]["checked"] is False
     assert stats["requirements"]["changed_nodes_serving_none"] == 0
-    assert not any(i["counts_against_ok"] for i in report["requirement_issues"])
+    assert not any(i["severity"] == "error" for i in report["requirement_issues"])
 
 
 class Calls:
@@ -492,8 +493,6 @@ def _nothing_attached(node_ids: list[str]) -> tuple[dict[str, Any], list[str]]:
 @pytest.fixture
 def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
     doubles = Calls(monkeypatch)
-    doubles.replace("node_requirements", lambda *_: ([], []))
-    doubles.replace("node_known_issues", lambda *_: [])
     doubles.replace("node_fields", _nothing_attached)
     doubles.replace("search_requirements", lambda *_: [])
     doubles.replace("requirement_stats", lambda *_: {"total": 0})
@@ -514,12 +513,16 @@ def _call_every_tool(graph: CodeGraph, repo_root: str | None = None) -> None:
 
 
 def _expected_calls(base: Path | None) -> list[tuple[str, tuple[Any, ...], dict[str, Any]]]:
+    digests = {} if base is None else staleness.digest_tree(NODE_FILES.values(), base)
     return [
-        ("node_requirements", ("adder",), {"source_base": base}),
-        ("node_known_issues", ("adder",), {"source_base": base}),
         ("node_fields", (["adder"],), {"source_base": base}),
-        ("requirement_stats", (), {"changed_node_ids": set(), "source_base": base}),
-        ("requirement_issues", (), {"source_base": base}),
+        ("node_fields", (["adder"],), {"source_base": base}),
+        (
+            "requirement_stats",
+            (),
+            {"changed_node_ids": set(), "source_base": base, "digests": digests},
+        ),
+        ("requirement_issues", (), {"source_base": base, "digests": digests}),
     ]
 
 
@@ -608,7 +611,10 @@ def test_node_merges_peer_warnings_into_existing_ones(
 ) -> None:
     real = Node.to_dict
     monkeypatch.setattr(Node, "to_dict", lambda self: {**real(self), "warnings": ["first"]})
-    calls.replace("node_requirements", lambda *_: ([], ["second"]))
+    calls.replace(
+        "node_fields",
+        lambda ids: ({i: {"requirements": [], "known_issues": []} for i in ids}, ["second"]),
+    )
 
     assert tools.kg_node(graph, "adder")["warnings"] == ["first", "second"]
 
@@ -663,11 +669,11 @@ def test_find_by_path_adds_the_node_to_each_row_and_deduplicates(
     assert row == {"id": "RULE-1", "state": "confirmed"}
 
 
-@pytest.mark.parametrize(("counts", "ok"), [(False, True), (True, False)])
-def test_validate_ok_follows_counts_against_ok(
-    graph: CodeGraph, calls: Calls, counts: bool, ok: bool
+@pytest.mark.parametrize(("severity", "ok"), [("warning", True), ("error", False)])
+def test_validate_ok_follows_the_severity(
+    graph: CodeGraph, calls: Calls, severity: str, ok: bool
 ) -> None:
-    issue = {"req_id": "RULE-1", "counts_against_ok": counts}
+    issue = {"req_id": "RULE-1", "severity": severity}
     calls.replace("requirement_issues", lambda *_: [issue])
 
     report = tools.kg_validate(graph)
@@ -682,7 +688,7 @@ def test_validate_ok_follows_counts_against_ok(
     [
         ("requirement_issues", tools.kg_validate),
         ("node_fields", lambda graph: tools.kg_find_by_path(graph, "adder.py")),
-        ("node_requirements", lambda graph: tools.kg_node(graph, "adder")),
+        ("node_fields", lambda graph: tools.kg_node(graph, "adder")),
         ("requirement_stats", tools.kg_stats),
     ],
 )
@@ -980,7 +986,7 @@ def test_validate_requirement_issues_are_pinned(shared_graph: CodeGraph) -> None
                 "state": "unconfirmed",
                 "message": "requirement RULE-1: the tested-by link to report is unconfirmed: "
                 "nobody has confirmed the link",
-                "counts_against_ok": False,
+                "severity": "warning",
             },
             {
                 "req_id": "RULE-2",
@@ -989,7 +995,7 @@ def test_validate_requirement_issues_are_pinned(shared_graph: CodeGraph) -> None
                 "state": "suspect",
                 "message": "requirement RULE-2: the implemented-by link to adder is suspect: "
                 "the code or the requirement text changed since the confirmation",
-                "counts_against_ok": False,
+                "severity": "warning",
             },
             {
                 "req_id": "RULE-2",
@@ -998,7 +1004,7 @@ def test_validate_requirement_issues_are_pinned(shared_graph: CodeGraph) -> None
                 "state": "unverifiable",
                 "message": f"requirement RULE-2: the tested-by link to {gone} is unverifiable: "
                 "a source file or the peer graph is not in reach",
-                "counts_against_ok": False,
+                "severity": "warning",
             },
         ],
     )

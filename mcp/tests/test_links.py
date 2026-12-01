@@ -377,11 +377,12 @@ def test_a_link_survives_the_export_build_round_trip(tmp_path: Path) -> None:
     finally:
         g.close()
 
-    _, nodes, _ = codec.from_dict(doc)
+    decoded = codec.decode(doc)
+    nodes = decoded.nodes
     assert nodes[0].links == [ExternalLink("cartographer_graph.db#rpn-main", "presented-by")]
 
     rebuilt = tmp_path / "knowledge" / "again.db"
-    build(rebuilt, *codec.from_dict(doc)[:2])
+    build(rebuilt, decoded.meta, nodes)
     g2 = CodeGraph(rebuilt)
     try:
         assert node_of(g2, "rpn_screen").links == nodes[0].links
@@ -568,7 +569,7 @@ def test_the_codec_refuses_an_absolute_target() -> None:
         "nodes": [{"id": "a", "kind": "K", "external_links": ["/etc/other.db#x"]}],
     }
     with pytest.raises(codec.DecodeError, match="relative to knowledge/"):
-        codec.from_dict(doc)
+        codec.decode(doc)
 
 
 def test_insert_refuses_an_escaping_target(conn) -> None:

@@ -30,12 +30,8 @@ if TYPE_CHECKING:
     from .models import KnownIssue, Requirement, RequirementLink
 
 _REQUIREMENT_TEXT_COLUMNS = ("title", "requirement", "acceptance", "why", "gap")
-_REQUIREMENT_STATUSES = ("planned", "partial", "done")
-_REQUIREMENT_ORIGINS = ("stated", "inferred")
-_REQUIREMENT_LINK_KINDS = ("implemented-by", "tested-by")
 
 _ROW_ID = re.compile(r"[A-Za-z0-9_.-]+")
-_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 
 # A tracker id: ACME-431, PROJ-1, ABC-1234. Two-plus uppercase alnum, a dash, digits.
 # The trailing `(?:/\d+)*` catches the range shorthand real graphs use —
@@ -136,10 +132,6 @@ def requirement_problems(req: Requirement, known_ids: Collection[str] = ()) -> l
     `known_ids` are the requirement ids of the same graph.
     """
     issues: list[str] = []
-    if not req.id.strip():
-        issues.append("empty id")
-    elif not _ROW_ID.fullmatch(req.id):
-        issues.append(f"id {req.id!r} may hold only ASCII letters, digits, `_`, `.` and `-`")
     if not req.title.strip():
         issues.append("empty title")
     issues += [f"title: {reason}" for reason in _length_problems(req.title)]
@@ -147,15 +139,6 @@ def requirement_problems(req: Requirement, known_ids: Collection[str] = ()) -> l
         issues.append("empty requirement")
     for column in _REQUIREMENT_TEXT_COLUMNS:
         issues += _column_problems(column, getattr(req, column), known_ids)
-
-    if req.status not in _REQUIREMENT_STATUSES:
-        expected = ", ".join(_REQUIREMENT_STATUSES)
-        issues.append(f"unrecognized status {req.status!r} (expected {expected})")
-    if req.gap and req.status == "done":
-        issues.append("gap must be empty when status is done")
-    if req.origin not in _REQUIREMENT_ORIGINS:
-        expected = ", ".join(_REQUIREMENT_ORIGINS)
-        issues.append(f"unrecognized origin {req.origin!r} (expected {expected})")
     for link in req.links:
         issues += _requirement_link_problems(link)
     return issues
@@ -163,10 +146,6 @@ def requirement_problems(req: Requirement, known_ids: Collection[str] = ()) -> l
 
 def _requirement_link_problems(link: RequirementLink) -> list[str]:
     issues: list[str] = []
-    if link.kind not in _REQUIREMENT_LINK_KINDS:
-        issues.append(f"unrecognized kind (expected {', '.join(_REQUIREMENT_LINK_KINDS)})")
-    if (link.node_id is None) == (link.target is None):
-        issues.append("needs exactly one of node_id or target")
     if link.node_id is not None and not link.node_id.strip():
         issues.append("empty node_id")
     if link.target is not None:
@@ -174,11 +153,8 @@ def _requirement_link_problems(link: RequirementLink) -> list[str]:
             split_target(link.target)
         except LinkError as exc:
             issues.append(str(exc))
-    if link.fingerprint is not None:
-        if not _FINGERPRINT.fullmatch(link.fingerprint):
-            issues.append("fingerprint must be 64 lowercase hex characters")
-        if not link.cleared_reason.strip():
-            issues.append("fingerprint without cleared_reason")
+    if link.fingerprint is not None and not link.cleared_reason.strip():
+        issues.append("fingerprint without cleared_reason")
     name = f"link kind={link.kind!r} node_id={link.node_id!r} target={link.target!r}"
     return [f"{name}: {reason}" for reason in issues]
 

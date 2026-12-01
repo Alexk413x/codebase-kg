@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
-from contextlib import closing
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from typing import Any
@@ -16,15 +14,21 @@ from . import (
     edit_nodes,
     export,
     overlap,
-    requirement_peers,
     staleness,
     writer,
 )
-from .edit_core import Change, EditError, apply
-from .links import normalize_target
+from .edit_core import (
+    Change,
+    EditError,
+    apply,
+    read_committed,
+    refuse_repeated_ids,
+    row_change,
+)
+from .links import Resolution, normalize_target
 from .models import Requirement, RequirementLink
+from .requirement_peers import PeerSet, resolved_state
 from .schema import REQUIREMENT_FTS_TABLE, REQUIREMENT_TABLE
-from .store import CodeGraph, StoreError
 
 PATCH_KEYS = tuple(f.name for f in fields(Requirement))
 LINK_PATCH_KEYS = ("kind", "node", "target")
@@ -53,22 +57,8 @@ def _required_id(value: object) -> str:
     return value.strip()
 
 
-def _refuse_repeats(ids: list[str]) -> None:
-    repeated = sorted(i for i, count in Counter(ids).items() if count > 1)
-    if repeated:
-        raise EditError(
-            f"the same requirement appears twice in one call: {', '.join(repeated)}. "
-            "Nothing was written."
-        )
-
-
-def _end(link: RequirementLink) -> str:
-    """The node id or the normalized target that `link` points at."""
-    return link.node_id if link.node_id is not None else normalize_target(link.target or "")
-
-
 def _key(link: RequirementLink) -> LinkKey:
-    return link.kind, _end(link)
+    return link.kind, writer.link_end(link)
 
 
 def _columns(requirement: Requirement) -> dict[str, Any]:
@@ -77,26 +67,11 @@ def _columns(requirement: Requirement) -> dict[str, Any]:
     return row
 
 
-def _row_change(
-    table: str, key: str, before: Mapping[str, Any] | None, after: Mapping[str, Any] | None
-) -> list[Change]:
-    old, new = before or {}, after or {}
-    moved = {
-        name: (old.get(name), new.get(name))
-        for name in (before or after or {})
-        if before is None or after is None or old[name] != new[name]
-    }
-    if not moved:
-        return []
-    action = "created" if before is None else "deleted" if after is None else "updated"
-    return [Change(table, key, action, moved)]
-
-
 def _changes(before: Requirement | None, after: Requirement | None) -> list[Change]:
     present = after or before
     assert present is not None
     req_id = present.id
-    changes = _row_change(
+    changes = row_change(
         REQUIREMENT_TABLE,
         req_id,
         None if before is None else _columns(before),
@@ -105,7 +80,7 @@ def _changes(before: Requirement | None, after: Requirement | None) -> list[Chan
     old = {_key(x): asdict(x) for x in (before.links if before else [])}
     new = {_key(x): asdict(x) for x in (after.links if after else [])}
     for kind, end in sorted(old.keys() | new.keys()):
-        changes += _row_change(
+        changes += row_change(
             "requirement_link",
             f"{req_id} {kind} {end}",
             old.get((kind, end)),
@@ -159,7 +134,7 @@ def _patches(raw: object) -> dict[str, Mapping[str, Any]]:
     """The patches keyed by requirement id, in call order."""
     patches = _items(raw, "requirements")
     ids = [_patch_id(patch) for patch in patches]
-    _refuse_repeats(ids)
+    refuse_repeated_ids(ids, "requirement")
     for req_id, patch in zip(ids, patches):
         _check_keys(patch, PATCH_KEYS, f"requirement '{req_id}'")
     return dict(zip(ids, patches))
@@ -184,10 +159,9 @@ def _link_values(raw: object, where: str) -> list[dict[str, Any]]:
 
 def _decode(values: Mapping[str, Any], where: str) -> Requirement:
     try:
-        [requirement] = codec.decode({"nodes": [], "requirements": [values]}).requirements
+        return codec.requirement_from_dict(values, "requirements[0]")
     except codec.DecodeError as exc:
         raise EditError(f"{where}: {exc}") from exc
-    return requirement
 
 
 def _keep_confirmations(
@@ -221,17 +195,12 @@ def _merge(current: Requirement | None, patch: Mapping[str, Any], req_id: str) -
 def _check_writable(
     conn: sqlite3.Connection, requirement: Requirement, known_ids: set[str]
 ) -> None:
-    where = f"requirement '{requirement.id}'"
-    problems = clean.requirement_problems(requirement, known_ids)
-    if problems:
-        raise EditError(f"{where}: {'; '.join(problems)}")
-    for link in requirement.links:
-        if link.node_id is None:
-            continue
-        if conn.execute("SELECT 1 FROM node WHERE id = ?", (link.node_id,)).fetchone() is None:
-            raise EditError(
-                f"{where} links to node '{link.node_id}', which is not in the graph"
-            )
+    def has_node(node_id: str) -> bool:
+        return conn.execute("SELECT 1 FROM node WHERE id = ?", (node_id,)).fetchone() is not None
+
+    refusal = writer.requirement_refusal(requirement, known_ids, has_node)
+    if refusal:
+        raise EditError(refusal)
 
 
 def upsert_requirement(
@@ -270,7 +239,7 @@ def upsert_requirement(
 
 def _delete_ids(raw: object) -> list[str]:
     ids = [_required_id(item) for item in _items(raw, "ids")]
-    _refuse_repeats(ids)
+    refuse_repeated_ids(ids, "requirement")
     return sorted(ids)
 
 
@@ -315,13 +284,7 @@ def _citation_refusal(citations: list[dict[str, Any]]) -> str:
 def _read_committed(
     path: Path, ids: list[str]
 ) -> tuple[list[Requirement], list[dict[str, Any]]]:
-    try:
-        CodeGraph(path).close()  # refuses a file that is not a graph this server speaks
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            return _existing(conn, ids), _citations(conn, ids)
-    except (StoreError, sqlite3.Error) as exc:
-        raise EditError(f"cannot preview the delete: {exc}") from exc
+    return read_committed(path, lambda conn: (_existing(conn, ids), _citations(conn, ids)))
 
 
 def delete_requirement(
@@ -388,10 +351,11 @@ def _selected(requirement: Requirement, names: list[str] | None) -> list[Require
         found = {
             _key(link)
             for link in requirement.links
-            if _end(link) == (name.strip() if link.target is None else normalize_target(name))
+            if writer.link_end(link)
+            == (name.strip() if link.target is None else normalize_target(name))
         }
         if not found:
-            ends = ", ".join(sorted({_end(link) for link in requirement.links}))
+            ends = ", ".join(sorted({writer.link_end(link) for link in requirement.links}))
             raise EditError(f"{where}: '{name}' is not a link of it. Its links: {ends}")
         chosen |= found
     return [link for link in requirement.links if _key(link) in chosen]
@@ -399,25 +363,17 @@ def _selected(requirement: Requirement, names: list[str] | None) -> list[Require
 
 def _current_fingerprint(
     conn: sqlite3.Connection,
+    peers: PeerSet,
     requirement: Requirement,
     link: RequirementLink,
-    graph: Path,
     base: Path | None,
-) -> str | None:
+) -> tuple[Resolution, str | None]:
     if link.target is not None:
-        return requirement_peers.target_fingerprint(requirement, link.target, graph)[1]
+        return peers.target_fingerprint(requirement, link.target)
     node = edit_nodes.read_node(conn, link.node_id or "")
     if base is None or node is None:
-        return None
-    return staleness.current_link_fingerprint(requirement, node, base)
-
-
-def _state(
-    requirement: Requirement, link: RequirementLink, current: str | None, graph: Path
-) -> str:
-    if link.target is not None:
-        return requirement_peers.target_link_state(link, requirement, graph)
-    return staleness.link_state(link.fingerprint, current)
+        return Resolution.OK, None
+    return Resolution.OK, staleness.current_link_fingerprint(requirement, node, base)
 
 
 def _confirm_links(
@@ -434,20 +390,21 @@ def _confirm_links(
     base = edit_nodes.source_base(conn, graph.resolve().parent)
     confirmed: dict[LinkKey, RequirementLink] = {}
     reports: list[dict[str, str]] = []
-    for link in _selected(requirement, names):
-        fingerprint = _current_fingerprint(conn, requirement, link, graph, base)
-        after = link
-        if fingerprint is not None:
-            after = replace(link, fingerprint=fingerprint, cleared_reason=reason)
-            confirmed[_key(link)] = after
-        reports.append(
-            {
-                "kind": link.kind,
-                "node" if link.target is None else "target": _end(link),
-                "state_before": _state(requirement, link, fingerprint, graph),
-                "state_after": _state(requirement, after, fingerprint, graph),
-            }
-        )
+    with PeerSet(graph) as peers:
+        for link in _selected(requirement, names):
+            outcome, fingerprint = _current_fingerprint(conn, peers, requirement, link, base)
+            after = link
+            if fingerprint is not None:
+                after = replace(link, fingerprint=fingerprint, cleared_reason=reason)
+                confirmed[_key(link)] = after
+            reports.append(
+                {
+                    "kind": link.kind,
+                    "node" if link.target is None else "target": writer.link_end(link),
+                    "state_before": resolved_state(outcome, link.fingerprint, fingerprint),
+                    "state_after": resolved_state(outcome, after.fingerprint, fingerprint),
+                }
+            )
     if not confirmed:
         stuck = ", ".join(
             f"{r.get('node') or r.get('target')} ({r['state_before']})" for r in reports

@@ -223,19 +223,11 @@ def message(findings: Any, graph_rel: str, commits: list[str]) -> str:
 
 def _requirement_lines(checker: Any, db: Path, root: str, changed: list[tuple[str, str]]) -> list[str]:
     """The requirements the changed files serve, one line per file, or nothing."""
-    # `_rel_to_root` returns a path outside `root` unchanged, where it can equal an anchor.
-    committed = {
-        checker._rel_to_root(rel, root): rel
-        for _, rel in changed
-        if not root or rel.startswith(root + "/")
-    }
-    found = checker.requirements_by_path(checker.read_requirement_links(db), committed)
+    found = checker.requirements_on_changed(db, root, changed)
     if not found:
         return []
     lines = ["Requirements on committed files (kg_requirement shows each):"]
-    for key in sorted(found)[:LIST_CAP]:
-        named = ", ".join(f"{req_id} ({title})" for req_id, title in found[key])
-        lines.append(f"  {committed[key]}: {named}")
+    lines += [f"  {rel}: {named}" for rel, named in found[:LIST_CAP]]
     if len(found) > LIST_CAP:
         lines.append(f"  ... and {len(found) - LIST_CAP} more")
     return lines

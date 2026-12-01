@@ -7,7 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -112,6 +112,23 @@ def there(tmp_path: Path) -> Path:
     return _repo(tmp_path, "there", [_node("adder", "add.py", "sum.py"), _node("other", "other.py")])
 
 
+def _target_fingerprint(
+    requirement: Requirement, target: str, graph: str | Path
+) -> tuple[Resolution, str | None]:
+    with requirement_peers.PeerSet(graph) as peers:
+        return peers.target_fingerprint(requirement, target)
+
+
+def _target_state(link: RequirementLink, requirement: Requirement, graph: Path) -> str:
+    with requirement_peers.PeerSet(graph) as peers:
+        return peers.target_state(link, requirement)
+
+
+def _peer_paths(meta: Meta, graph: Path, external: Iterable[ExternalLink]) -> list[Path]:
+    paths, _ = requirement_peers._peer_entries(meta, graph, external)
+    return [requirement_peers._canonical(path) for path in paths]
+
+
 def _local_fingerprint(requirement: Requirement, path: Path, node_id: str) -> str | None:
     graph = CodeGraph(path)
     try:
@@ -125,11 +142,11 @@ def _local_fingerprint(requirement: Requirement, path: Path, node_id: str) -> st
 
 
 def _state(requirement: Requirement, graph: Path, target: str, stored: str | None = None) -> str:
-    return requirement_peers.target_link_state(_implements(target, stored), requirement, graph)
+    return _target_state(_implements(target, stored), requirement, graph)
 
 
 def _confirm(requirement: Requirement, graph: Path, target: str = PEER_TARGET) -> str:
-    outcome, current = requirement_peers.target_fingerprint(requirement, target, graph)
+    outcome, current = _target_fingerprint(requirement, target, graph)
     assert outcome is Resolution.OK
     assert current is not None
     return current
@@ -181,7 +198,7 @@ def test_the_target_fingerprint_equals_the_local_one(
     requirement = _requirement()
     expected = _local_fingerprint(requirement, peer, "adder")
     assert expected is not None
-    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, here) == (
+    assert _target_fingerprint(requirement, PEER_TARGET, here) == (
         Resolution.OK,
         expected,
     )
@@ -195,7 +212,7 @@ def test_a_peer_node_without_anchors_has_the_local_text_fingerprint(
     requirement = _requirement()
     expected = _local_fingerprint(requirement, peer, "adder")
     assert expected is not None
-    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, here) == (
+    assert _target_fingerprint(requirement, PEER_TARGET, here) == (
         Resolution.OK,
         expected,
     )
@@ -217,7 +234,7 @@ def test_the_peer_resolves_from_the_directory_of_the_graph_holding_the_requireme
     expected = _confirm(requirement, here)
     monkeypatch.chdir(tmp_path / "here")
     relative = "knowledge/code_graph.db"
-    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, relative) == (
+    assert _target_fingerprint(requirement, PEER_TARGET, relative) == (
         Resolution.OK,
         expected,
     )
@@ -231,14 +248,14 @@ def test_the_peer_resolves_from_the_directory_of_the_graph_holding_the_requireme
     ],
 )
 def test_a_backslash_target_follows_the_same_peer(here: Path, there: Path, target: str) -> None:
-    outcome, current = requirement_peers.target_fingerprint(_requirement(), target, here)
+    outcome, current = _target_fingerprint(_requirement(), target, here)
     assert outcome is Resolution.OK
     assert current == _local_fingerprint(_requirement(), there, "adder")
 
 
 def test_a_target_naming_an_absent_node_is_broken(here: Path, there: Path) -> None:
     target = f"{PEER_ENTRY}#missing"
-    assert requirement_peers.target_fingerprint(_requirement(), target, here) == (
+    assert _target_fingerprint(_requirement(), target, here) == (
         Resolution.DANGLING,
         None,
     )
@@ -255,7 +272,7 @@ def test_a_target_naming_an_absent_node_is_broken(here: Path, there: Path) -> No
     ],
 )
 def test_a_malformed_or_absolute_target_is_broken(here: Path, target: str) -> None:
-    assert requirement_peers.target_fingerprint(_requirement(), target, here) == (
+    assert _target_fingerprint(_requirement(), target, here) == (
         Resolution.MALFORMED,
         None,
     )
@@ -266,7 +283,7 @@ def test_a_malformed_or_absolute_target_is_broken(here: Path, target: str) -> No
 def test_an_absent_peer_follows_the_stored_fingerprint(
     here: Path, stored: str | None, state: str
 ) -> None:
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.PEER_ABSENT,
         None,
     )
@@ -280,7 +297,7 @@ def test_a_peer_that_is_not_a_database_follows_the_stored_fingerprint(
     peer = _graph_path(tmp_path, "there")
     peer.parent.mkdir(parents=True)
     peer.write_bytes(b"not a database, " * 100)
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.PEER_UNREADABLE,
         None,
     )
@@ -292,7 +309,7 @@ def test_an_empty_database_peer_is_unreadable(
     here: Path, tmp_path: Path, stored: str | None, state: str
 ) -> None:
     _sql(_graph_path(tmp_path, "there"), "CREATE TABLE unrelated (x);")
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.PEER_UNREADABLE,
         None,
     )
@@ -321,7 +338,7 @@ def test_a_peer_that_cannot_be_opened_is_unreadable_and_warns(
     monkeypatch.setattr(requirement_peers, "_open_read_only", refuse)
 
     target = f"{PEER_ENTRY}#screen_total"
-    assert requirement_peers.target_fingerprint(_requirement(), target, here) == (
+    assert _target_fingerprint(_requirement(), target, here) == (
         Resolution.PEER_UNREADABLE,
         None,
     )
@@ -338,7 +355,7 @@ def test_a_missing_peer_source_file_is_unverifiable_once_confirmed(
     requirement = _requirement()
     stored = _confirm(requirement, here)
     (tmp_path / "there" / "sum.py").unlink()
-    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, here) == (
+    assert _target_fingerprint(requirement, PEER_TARGET, here) == (
         Resolution.OK,
         None,
     )
@@ -349,7 +366,7 @@ def test_a_missing_peer_source_file_leaves_a_new_link_unconfirmed(
     here: Path, there: Path, tmp_path: Path
 ) -> None:
     (tmp_path / "there" / "sum.py").unlink()
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.OK,
         None,
     )
@@ -362,7 +379,7 @@ def test_a_peer_with_no_source_tree_has_no_fingerprint(
 ) -> None:
     for name in ("add.py", "sum.py", "other.py"):
         (tmp_path / "there" / name).unlink()
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.OK,
         None,
     )
@@ -397,7 +414,7 @@ def test_a_peer_that_cannot_be_fingerprinted_follows_the_stored_fingerprint(
 ) -> None:
     _sql(_graph_path(tmp_path, "there"), script)
     (tmp_path / "there" / "add.py").write_text("total = 0\n", encoding="utf-8")
-    assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
+    assert _target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.OK,
         None,
     )
@@ -420,7 +437,7 @@ def test_a_node_with_no_source_files_is_fingerprinted_by_the_requirement_text(
     _sql(_graph_path(tmp_path, "there"), script)
     requirement = _requirement()
     text_only = staleness.fingerprint(requirement.requirement, requirement.acceptance, {})
-    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, here) == (
+    assert _target_fingerprint(requirement, PEER_TARGET, here) == (
         Resolution.OK,
         text_only,
     )
@@ -465,7 +482,7 @@ def test_target_fingerprint_reports_the_same_outcome_as_resolve(
     )
 
     resolved = links.resolve(knowledge, target)
-    fingerprinted, _ = requirement_peers.target_fingerprint(_requirement(), target, here)
+    fingerprinted, _ = _target_fingerprint(_requirement(), target, here)
 
     assert fingerprinted is resolved
     assert resolved is outcome
@@ -481,13 +498,13 @@ def _resolved(tmp_path: Path, *repos: str) -> list[Path]:
 def test_meta_peers_wins_over_external_link_targets(here: Path, tmp_path: Path) -> None:
     meta = _meta(peers=PEER_ENTRY)
     external = [ExternalLink("../../elsewhere/knowledge/code_graph.db#x")]
-    assert requirement_peers.peer_paths(meta, here, external) == _resolved(tmp_path, "there")
+    assert _peer_paths(meta, here, external) == _resolved(tmp_path, "there")
 
 
 @pytest.mark.parametrize("value", ["", "  \n\n"])
 def test_an_empty_meta_peers_means_no_peers(here: Path, value: str) -> None:
     external = [ExternalLink(PEER_TARGET)]
-    assert requirement_peers.peer_paths(_meta(peers=value), here, external) == []
+    assert _peer_paths(_meta(peers=value), here, external) == []
 
 
 def test_without_meta_peers_the_external_link_targets_name_the_peers(
@@ -501,7 +518,7 @@ def test_without_meta_peers_the_external_link_targets_name_the_peers(
     expected = sorted(
         [*_resolved(tmp_path, "there"), (here.parent / "screens.db").resolve()]
     )
-    assert requirement_peers.peer_paths(_meta(), here, iter(external)) == expected
+    assert _peer_paths(_meta(), here, iter(external)) == expected
 
 
 def test_peer_paths_normalizes_separators_and_the_knowledge_prefix(here: Path) -> None:
@@ -512,7 +529,7 @@ def test_peer_paths_normalizes_separators_and_the_knowledge_prefix(here: Path) -
             (here.parent / PEER_ENTRY).resolve(),
         ]
     )
-    assert requirement_peers.peer_paths(meta, here, []) == expected
+    assert _peer_paths(meta, here, []) == expected
 
 
 def test_peer_paths_drops_duplicates_and_the_graph_itself(here: Path, tmp_path: Path) -> None:
@@ -528,26 +545,26 @@ def test_peer_paths_drops_duplicates_and_the_graph_itself(here: Path, tmp_path: 
             ]
         )
     )
-    assert requirement_peers.peer_paths(meta, here, []) == _resolved(tmp_path, "there")
+    assert _peer_paths(meta, here, []) == _resolved(tmp_path, "there")
 
 
 def test_peer_paths_order_does_not_depend_on_the_input_order(here: Path, tmp_path: Path) -> None:
     forward = _meta(peers="../../a/knowledge/code_graph.db\n../../b/knowledge/code_graph.db")
     backward = _meta(peers="../../b/knowledge/code_graph.db\n../../a/knowledge/code_graph.db")
-    assert requirement_peers.peer_paths(forward, here, []) == _resolved(tmp_path, "a", "b")
-    assert requirement_peers.peer_paths(backward, here, []) == _resolved(tmp_path, "a", "b")
+    assert _peer_paths(forward, here, []) == _resolved(tmp_path, "a", "b")
+    assert _peer_paths(backward, here, []) == _resolved(tmp_path, "a", "b")
 
 
 def test_peer_paths_leaves_out_absolute_and_malformed_entries(here: Path, tmp_path: Path) -> None:
     meta = _meta(peers=f"/abs/code_graph.db\nC:\\repo\\code_graph.db\n{PEER_ENTRY}")
-    assert requirement_peers.peer_paths(meta, here, []) == _resolved(tmp_path, "there")
+    assert _peer_paths(meta, here, []) == _resolved(tmp_path, "there")
     external = [
         ExternalLink("/abs/code_graph.db#x"),
         ExternalLink("no_separator"),
         ExternalLink("code_graph.db#"),
         ExternalLink(PEER_TARGET),
     ]
-    assert requirement_peers.peer_paths(_meta(), here, external) == _resolved(tmp_path, "there")
+    assert _peer_paths(_meta(), here, external) == _resolved(tmp_path, "there")
 
 
 # --- peer_requirement_links --------------------------------------------------
@@ -556,7 +573,10 @@ def test_peer_paths_leaves_out_absolute_and_malformed_entries(here: Path, tmp_pa
 def _requirements_for(
     graph: Path, node_id: str = "screen_total", peers: str | None = PEER_ENTRY
 ) -> tuple[list[PeerRequirementLink], list[str]]:
-    return requirement_peers.peer_requirement_links(graph, node_id, _meta(peers=peers), [])
+    found, warnings = requirement_peers.peer_requirement_links(
+        graph, [node_id], _meta(peers=peers), []
+    )
+    return found[node_id], warnings
 
 
 def _peer_with_requirements(
@@ -592,7 +612,7 @@ def test_rows_naming_this_node_are_found_in_a_sibling_peer(here: Path, tmp_path:
     found = rows[0].requirement
     assert replace(found, links=[]) == replace(wanted, links=[])
     assert sorted(map(repr, found.links)) == sorted(map(repr, wanted.links))
-    assert requirement_peers.target_link_state(rows[0].link, found, rows[0].peer) == "unconfirmed"
+    assert _target_state(rows[0].link, found, rows[0].peer) == "unconfirmed"
 
 
 def test_a_found_row_computes_its_state_against_this_graph(here: Path, tmp_path: Path) -> None:
@@ -604,7 +624,7 @@ def test_a_found_row_computes_its_state_against_this_graph(here: Path, tmp_path:
     rows, _ = _requirements_for(here)
 
     [row] = rows
-    state = requirement_peers.target_link_state(row.link, row.requirement, row.peer)
+    state = _target_state(row.link, row.requirement, row.peer)
     assert state == "confirmed"
 
 
@@ -612,10 +632,10 @@ def test_external_links_name_the_peers_when_meta_peers_is_absent(
     here: Path, tmp_path: Path
 ) -> None:
     _peer_with_requirements(tmp_path, "there", _requirement("RULE-1", _implements(HERE_TARGET)))
-    rows, warnings = requirement_peers.peer_requirement_links(
-        here, "screen_total", _meta(), [ExternalLink(f"{PEER_ENTRY}#screen_total")]
+    found, warnings = requirement_peers.peer_requirement_links(
+        here, ["screen_total"], _meta(), [ExternalLink(f"{PEER_ENTRY}#screen_total")]
     )
-    assert [r.requirement.id for r in rows] == ["RULE-1"]
+    assert [r.requirement.id for r in found["screen_total"]] == ["RULE-1"]
     assert warnings == []
 
 
@@ -836,28 +856,8 @@ def test_a_peer_set_opens_nothing_until_it_is_asked(
     here: Path, there: Path, opened: list[tuple[Path, sqlite3.Connection]]
 ) -> None:
     with PeerSet(here, _meta(peers=PEER_ENTRY)) as peers:
-        assert peers.paths == [there.resolve()]
         assert peers.warnings == []
     assert opened == []
-
-
-@pytest.mark.parametrize("peers_value", [None, "", PEER_ENTRY, f"{ABSOLUTE_ENTRY}\ngone.db"])
-def test_peer_set_paths_are_the_peer_paths(here: Path, peers_value: str | None) -> None:
-    meta = _meta(peers=peers_value)
-    external = [ExternalLink("screens.db#home"), ExternalLink(PEER_TARGET)]
-    with PeerSet(str(here), meta, iter(external)) as peers:
-        assert peers.paths == requirement_peers.peer_paths(meta, here, external)
-        peers.paths.clear()
-        assert peers.paths == requirement_peers.peer_paths(meta, here, external)
-
-
-def test_a_peer_set_without_meta_takes_the_peers_from_external_links(
-    here: Path, there: Path
-) -> None:
-    with PeerSet(here) as peers:
-        assert peers.paths == []
-    with PeerSet(here, external_links=[ExternalLink(PEER_TARGET)]) as peers:
-        assert peers.paths == [there.resolve()]
 
 
 def test_requirement_links_over_several_nodes_open_each_peer_once(
@@ -1021,7 +1021,7 @@ def test_target_state_agrees_with_the_wrapper(
             assert _state(requirement, here, target, stored) == state, target
             assert peers.target_fingerprint(
                 requirement, target
-            ) == requirement_peers.target_fingerprint(requirement, target, here), target
+            ) == _target_fingerprint(requirement, target, here), target
 
 
 def test_a_peer_entry_through_an_absent_directory_is_absent_as_a_target_is(
@@ -1042,7 +1042,7 @@ def test_a_peer_entry_through_an_absent_directory_is_absent_as_a_target_is(
             Resolution.PEER_ABSENT,
             None,
         )
-    assert requirement_peers.peer_paths(_meta(peers=detour), here, []) == _resolved(
+    assert _peer_paths(_meta(peers=detour), here, []) == _resolved(
         tmp_path, "there"
     )
     assert len(_requirements_for(here)[0]) == 1

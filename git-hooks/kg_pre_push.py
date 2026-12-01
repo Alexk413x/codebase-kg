@@ -533,8 +533,13 @@ def suspect_text(n: int) -> str:
 
 
 def link_paths(links: Iterable[RequirementLink]) -> list[str]:
-    """The anchor paths to digest before judging `links`."""
-    return sorted({path for link in links for path in link.anchors or ()})
+    """The anchor paths to digest before judging `links`.
+
+    A link without a stored fingerprint is never suspect, so its anchors need no digest.
+    """
+    return sorted(
+        {path for link in links if link.fingerprint is not None for path in link.anchors or ()}
+    )
 
 
 def requirements_by_path(
@@ -546,6 +551,23 @@ def requirements_by_path(
         for path in link.anchors or ():
             served.setdefault(path, set()).add((link.requirement_id, link.title))
     return {path: sorted(served[path]) for path in paths if path in served}
+
+
+def requirements_on_changed(
+    db: Path, root: str, changed: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """The changed files that serve requirements, as (repo-relative path, "ID (title), ..."), sorted."""
+    # `_rel_to_root` returns a path outside `root` unchanged, where it can equal an anchor.
+    keyed = {
+        _rel_to_root(rel, root): rel
+        for _, rel in changed
+        if not root or rel.startswith(root + "/")
+    }
+    found = requirements_by_path(read_requirement_links(db), keyed)
+    return [
+        (keyed[key], ", ".join(f"{req_id} ({title})" for req_id, title in found[key]))
+        for key in sorted(found)
+    ]
 
 
 def is_source(rel: str, root: str, graph_rel: str | None, covers=None, exempt=None) -> bool:
@@ -670,28 +692,25 @@ def _root_to_rel(path: str, root: str) -> str:
     return f"{root}/{path}" if root else path
 
 
-def repo_staleness(
-    graph: Graph, root: str, revs: list[str], read: dict[str, str] | None = None
-) -> Staleness:
+def repo_digests(graph: Graph, root: str, revs: list[str]) -> dict[str, str]:
+    """The digest of every anchored file in `revs`, keyed by anchor path.
+
+    Read from `revs` rather than the working tree for the same reason the change
+    set is: a push of a branch that is not checked out would otherwise be
+    compared against whatever happens to be on disk.
+    """
+    by_rel = {_root_to_rel(p, root): p for p in sorted(graph.anchored)}
+    return {by_rel[rel]: sha for rel, sha in digests_for(list(by_rel), revs).items()}
+
+
+def repo_staleness(graph: Graph, root: str, revs: list[str]) -> Staleness:
     """Every anchored file in the repo against its baseline, read out of git.
 
     The question neither hook was asking. `analyze` compares a change set, so a
     file that drifts and is never re-derived is named once and then never again;
     this compares the whole map, so stale files cannot go quiet by being old.
-
-    Read from `revs` rather than the working tree for the same reason the change
-    set is: a push of a branch that is not checked out would otherwise be
-    compared against whatever happens to be on disk.
-
-    `read`, when given, receives the digests keyed by anchor path.
     """
-    anchored = sorted(graph.anchored)
-    by_rel = {_root_to_rel(p, root): p for p in anchored}
-    digests = digests_for(list(by_rel), revs)
-    current = {by_rel[rel]: sha for rel, sha in digests.items()}
-    if read is not None:
-        read.update(current)
-    return classify(anchored, graph.baselines, current)
+    return classify(sorted(graph.anchored), graph.baselines, repo_digests(graph, root, revs))
 
 
 def stale_nodes(graph: Graph, paths: list[str]) -> list[str]:
@@ -969,8 +988,8 @@ def _run() -> int:
 
     # The repo-wide pass, over every anchored file rather than the change set.
     revs = push_tips(refs) or ["HEAD"]
-    digests: dict[str, str] = {}
-    split = repo_staleness(graph, root, revs, digests)
+    digests = repo_digests(graph, root, revs)
+    split = classify(sorted(graph.anchored), graph.baselines, digests)
     blocked = bool(split.stale) and not acknowledged(split.stale)
 
     if any(findings):

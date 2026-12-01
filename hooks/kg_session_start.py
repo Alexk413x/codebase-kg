@@ -48,13 +48,13 @@ import re
 import subprocess
 import sys
 import time
-import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _codex_config import refresh as refresh_codex_config
 from _config import (
+    _rows,
     as_local_path,
     find_graph,
     graph_meta,
@@ -65,12 +65,11 @@ from _config import (
     skip_kg,
     write_state,
 )
-from _shim_loader import load_shim
+from _shim_loader import load_checker, load_shim
 
 DEFAULT_HOOKS_DIR = ".githooks"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_MANIFEST = PLUGIN_ROOT / ".claude-plugin" / "plugin.json"
-CHECKER = PLUGIN_ROOT / "git-hooks" / "kg_pre_push.py"
 # hooks.json gives this hook 10 s. Every git call and the requirement-link digests
 # share one deadline a little inside that, so a stale pin on an offline machine or a
 # large source file set cannot push the hook past it.
@@ -247,10 +246,17 @@ def unreadable_pin(graph: Path, pinned: str) -> str | None:
     return None
 
 
-def advice(proj: Path) -> str | None:
-    """The one line to print, or None to stay silent."""
+def locate(proj: Path) -> tuple[dict[str, object], Path | None]:
+    """The per-clone config and the graph file, which is None when the repo has no graph."""
     cfg = load_config(proj)
-    graph = find_graph(proj, cfg)
+    return cfg, find_graph(proj, cfg)
+
+
+def advice(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
+    """The one line to print, or None to stay silent."""
+    _, graph = located or locate(proj)
     if graph is None:
         return None
     if _git(proj, "rev-parse", "--is-inside-work-tree") != "true":
@@ -311,25 +317,20 @@ def advice(proj: Path) -> str | None:
     )
 
 
-def _load_checker() -> types.ModuleType:
-    """`git-hooks/kg_pre_push.py`, compiled in memory so no `__pycache__` lands in the plugin folder."""
-    module = types.ModuleType("kg_pre_push")
-    module.__file__ = str(CHECKER)
-    exec(compile(CHECKER.read_text(encoding="utf-8"), str(CHECKER), "exec"), module.__dict__)  # noqa: S102
-    return module
-
-
-def requirement_line(proj: Path) -> str | None:
+def requirement_line(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
     # Caught here, not in main(): a failure must not drop the other lines, one of
     # which reports a pin that is already moved.
     try:
         if _timeout(HOOK_BUDGET) is None:
             return None
-        cfg = load_config(proj)
-        graph = find_graph(proj, cfg)
+        cfg, graph = located or locate(proj)
         if graph is None:
             return None
-        checker = _load_checker()
+        if not _rows(graph, "SELECT 1 FROM requirement_link WHERE fingerprint IS NOT NULL LIMIT 1"):
+            return None
+        checker = load_checker()
         links = checker.read_requirement_links(graph)
         if not links:
             return None
@@ -393,7 +394,9 @@ def _hint_once(key: str, text: str) -> str | None:
     return text if write_state(record, seen) else None
 
 
-def platform_hint(proj: Path) -> str | None:
+def platform_hint(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
     """One line about where the project runs, at most once, or None.
 
     On Windows outside WSL it names WSL 2, once for the machine. In WSL with the project on a
@@ -403,8 +406,8 @@ def platform_hint(proj: Path) -> str | None:
     """
     if os.environ.get(PLATFORM_HINT_ENV, "").strip().lower() in {"off", "0", "false", "no"}:
         return None
-    cfg = load_config(proj)
-    if cfg.get("platform_hint") is False or find_graph(proj, cfg) is None:
+    cfg, graph = located or locate(proj)
+    if cfg.get("platform_hint") is False or graph is None:
         return None
     if on_windows():
         return _hint_once(
@@ -437,7 +440,12 @@ def main() -> None:
             return
         cwd = data.get("cwd")
         proj = project_dir(cwd if isinstance(cwd, str) else None)
-        messages = [advice(proj), requirement_line(proj), platform_hint(proj)]
+        located = locate(proj)
+        messages = [
+            advice(proj, located),
+            requirement_line(proj, located),
+            platform_hint(proj, located),
+        ]
         if "--codex" in sys.argv[1:]:
             messages.append(refresh_codex_config(PLUGIN_ROOT))
         text = "\n".join(m for m in messages if m)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -86,17 +86,6 @@ def _peer_entries(
     return [found[key] for key in sorted(found) if key != own], sorted(absolute)
 
 
-def peer_paths(
-    meta: models.Meta, graph_path: str | Path, external_links: Iterable[ExternalLink]
-) -> list[Path]:
-    """The graphs whose requirements may link into this one (SCHEMA.md §14.6).
-
-    `meta.peers` names them when the key is present, and the `external_links`
-    targets otherwise. A peer that is absent from disk stays in the list.
-    """
-    return [_canonical(path) for path in _peer_entries(meta, graph_path, external_links)[0]]
-
-
 @dataclass(frozen=True)
 class PeerRequirementLink:
     """A link held by a peer graph that names a node of this graph."""
@@ -107,17 +96,16 @@ class PeerRequirementLink:
 
 
 def _named_node(
-    target: str | None, peer_dir: Path, graph: Path, node_ids: Collection[str]
+    target: str | None, node_ids: Collection[str], names_graph: Callable[[str], bool]
 ) -> str | None:
-    """The one of `node_ids` in `graph` that a target held in `peer_dir` names."""
+    """The one of `node_ids` that `target` names, when its db file is this graph."""
     if target is None:
         return None
     try:
         db_file, node_id = split_target(target)
     except LinkError:
         return None
-    # By resolved path, because sibling repos all call their graph code_graph.db.
-    if node_id not in node_ids or _canonical(peer_dir / db_file) != graph:
+    if node_id not in node_ids or not names_graph(db_file):
         return None
     return node_id
 
@@ -202,6 +190,7 @@ class PeerSet(AbstractContextManager["PeerSet"]):
         self._paths, self._absolute = _peer_entries(meta, graph_path, external_links)
         # Insertion order is the order of `warnings`.
         self._peers: dict[Path, _Peer] = {}
+        self._reached: dict[Path, tuple[Resolution, _Peer]] = {}
         self._digests: dict[Path, str | None] = {}
         self._listed = False
         self._closed = False
@@ -221,11 +210,6 @@ class PeerSet(AbstractContextManager["PeerSet"]):
             peer.close()
 
     @property
-    def paths(self) -> list[Path]:
-        """The list `peer_paths` returns."""
-        return [_canonical(path) for path in self._paths]
-
-    @property
     def warnings(self) -> list[str]:
         """Each peer that had to be skipped, in the order the set first touched it.
 
@@ -238,7 +222,7 @@ class PeerSet(AbstractContextManager["PeerSet"]):
     def requirement_links(
         self, node_ids: Collection[str]
     ) -> dict[str, list[PeerRequirementLink]]:
-        """The links of the peers in `paths` that name one of `node_ids`, by node id.
+        """The links of this graph's peers that name one of `node_ids`, by node id.
 
         Each list is ordered by peer, requirement id and link kind.
         """
@@ -267,7 +251,7 @@ class PeerSet(AbstractContextManager["PeerSet"]):
         `(OK, None)` means the node exists but its source cannot be fingerprinted
         from here. A node with no source files, such as an entity of a graph that is
         not a code graph, gets the fingerprint of the requirement text alone. The
-        target may name a peer outside `paths`.
+        target may name a peer that is not one of this graph's listed peers.
         """
         outcome, peer, node_id = self._lookup(target)
         if peer is None:
@@ -282,9 +266,7 @@ class PeerSet(AbstractContextManager["PeerSet"]):
     ) -> str:
         """The SCHEMA.md §14.3 state of a `target` link held by this graph."""
         outcome, current = self.target_fingerprint(requirement, link.target or "")
-        if outcome in (Resolution.MALFORMED, Resolution.DANGLING):
-            return "broken"
-        return staleness.link_state(link.fingerprint, current)
+        return resolved_state(outcome, link.fingerprint, current)
 
     def target_description(self, target: str) -> str | None:
         """The description of the entity `target` names, or None when out of reach."""
@@ -302,6 +284,11 @@ class PeerSet(AbstractContextManager["PeerSet"]):
         """The peer at `path`, opened on first use, and whether it can be queried."""
         if self._closed:
             raise RuntimeError("the PeerSet is closed")
+        if path not in self._reached:
+            self._reached[path] = self._open(path)
+        return self._reached[path]
+
+    def _open(self, path: Path) -> tuple[Resolution, _Peer]:
         key = _canonical(path)
         if key not in self._peers:
             self._peers[key] = _Peer(key)
@@ -358,9 +345,10 @@ class PeerSet(AbstractContextManager["PeerSet"]):
             base = peer.source_base
             if base is None:
                 return None
-            read = {path: self._digest(base, path) for path in paths}
-            digests = {path: sha for path, sha in read.items() if sha is not None}
-            if len(digests) < len(read):
+            digests = staleness.every_digest(
+                paths, {path: self._digest(base, path) for path in paths}
+            )
+            if digests is None:
                 return None
             return staleness.fingerprint(
                 requirement.requirement, requirement.acceptance, digests
@@ -378,13 +366,20 @@ class PeerSet(AbstractContextManager["PeerSet"]):
 def _links_naming(
     peer: _Peer, graph: Path, node_ids: Collection[str]
 ) -> list[tuple[str, PeerRequirementLink]]:
+    names: dict[str, bool] = {}
+
+    # By resolved path, because sibling repos all call their graph code_graph.db.
+    def names_graph(db_file: str) -> bool:
+        if db_file not in names:
+            names[db_file] = _canonical(peer.path.parent / db_file) == graph
+        return names[db_file]
+
     found: list[tuple[str, PeerRequirementLink]] = []
     for requirement in export.read_requirements(peer.conn):
         named = [
             (node_id, link)
             for link in requirement.links
-            if (node_id := _named_node(link.target, peer.path.parent, graph, node_ids))
-            is not None
+            if (node_id := _named_node(link.target, node_ids, names_graph)) is not None
         ]
         if not named:
             continue
@@ -398,32 +393,23 @@ def _links_naming(
     return found
 
 
-def target_fingerprint(
-    requirement: models.Requirement, target: str, graph_path: str | Path
-) -> tuple[Resolution, str | None]:
-    """`PeerSet.target_fingerprint` for one target of the graph at `graph_path`."""
-    with PeerSet(graph_path) as peers:
-        return peers.target_fingerprint(requirement, target)
-
-
-def target_link_state(
-    link: models.RequirementLink, requirement: models.Requirement, graph_path: str | Path
-) -> str:
-    """The SCHEMA.md §14.3 state of a `target` link held by the graph at `graph_path`."""
-    with PeerSet(graph_path) as peers:
-        return peers.target_state(link, requirement)
+def resolved_state(outcome: Resolution, stored: str | None, current: str | None) -> str:
+    """The SCHEMA.md §14.3 state of a `target` link, from how its target resolved."""
+    if outcome in (Resolution.MALFORMED, Resolution.DANGLING):
+        return "broken"
+    return staleness.link_state(stored, current)
 
 
 def peer_requirement_links(
     graph_path: str | Path,
-    node_id: str,
+    node_ids: Collection[str],
     meta: models.Meta,
     external_links: Iterable[ExternalLink],
-) -> tuple[list[PeerRequirementLink], list[str]]:
-    """The peer requirement links that name `node_id` of the graph at `graph_path`.
+) -> tuple[dict[str, list[PeerRequirementLink]], list[str]]:
+    """The peer requirement links that name `node_ids` of the graph at `graph_path`.
 
-    Returns the links, ordered by peer, requirement id and link kind, and one
-    warning for each peer that had to be skipped.
+    Returns the links by node id, each list ordered by peer, requirement id and link
+    kind, and one warning for each peer that had to be skipped.
     """
     with PeerSet(graph_path, meta, external_links) as peers:
-        return peers.requirement_links([node_id])[node_id], peers.warnings
+        return peers.requirement_links(node_ids), peers.warnings

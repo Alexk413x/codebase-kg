@@ -729,8 +729,8 @@ The read tools gain these fields:
 - `kg_stats` returns `requirements`: counts by status, origin and link state; the number of
   nodes that serve a requirement; and the number of nodes whose files changed since the
   graph was built and that serve none.
-- `kg_validate` returns `requirement_issues`. A `broken` link counts against `ok`; every
-  other state is advice.
+- `kg_validate` returns `requirement_issues`. Each issue has a `severity`. A `broken` link is an
+  `error` and counts against `ok`; every other state is a `warning`, which is advice.
 
 ### 14.8 Hooks
 

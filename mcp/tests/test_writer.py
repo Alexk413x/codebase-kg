@@ -476,8 +476,6 @@ def test_insert_helpers_write_into_an_open_graph(tmp_path: Path, sample_meta: Me
     "kwargs, stamp, has_reference, has_rows",
     [
         ({"version": 3}, "3", False, False),
-        ({"keep_v3": True}, "3", False, False),
-        ({"keep_v3": True, "version": 3}, "3", False, False),
         ({"version": 4}, "4", True, False),
         ({"version": 5}, "5", True, True),
         ({"version": None}, "5", True, True),
@@ -505,35 +503,18 @@ def test_version_selects_the_table_set_and_stamp(
         assert not extra & names
 
 
-def test_keep_v3_writes_the_same_bytes_as_version_3(tmp_path: Path, sample_meta: Meta) -> None:
-    a, b = tmp_path / "a.db", tmp_path / "b.db"
-    build(a, sample_meta, _nodes(), keep_v3=True)
-    build(b, sample_meta, _nodes(), version=3)
-    assert _sha(a) == _sha(b)
-
-
 @pytest.mark.parametrize("version", [0, 2, 6])
 def test_unknown_version_refused(tmp_path: Path, sample_meta: Meta, version: int) -> None:
     _assert_refused_untouched(tmp_path, sample_meta, f"version {version}", version=version)
-
-
-@pytest.mark.parametrize("version", [4, 5])
-def test_keep_v3_with_another_version_refused(
-    tmp_path: Path, sample_meta: Meta, version: int
-) -> None:
-    _assert_refused_untouched(tmp_path, sample_meta, "keep_v3", keep_v3=True, version=version)
 
 
 def _referencing_nodes() -> list[Node]:
     return [Node(id="a", kind="K", references=[Reference(url="https://example.test/doc")])]
 
 
-@pytest.mark.parametrize("kwargs", [{"version": 3}, {"keep_v3": True}])
-def test_references_refused_at_v3(
-    tmp_path: Path, sample_meta: Meta, kwargs: dict[str, object]
-) -> None:
+def test_references_refused_at_v3(tmp_path: Path, sample_meta: Meta) -> None:
     with pytest.raises(BuildError, match="no reference table"):
-        build(tmp_path / "g.db", sample_meta, _referencing_nodes(), **kwargs)  # type: ignore[arg-type]
+        build(tmp_path / "g.db", sample_meta, _referencing_nodes(), version=3)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -543,7 +524,7 @@ def test_references_written_at_v4(tmp_path: Path, sample_meta: Meta) -> None:
     assert _rows(db, "SELECT node_id, url FROM reference") == [("a", "https://example.test/doc")]
 
 
-@pytest.mark.parametrize("shape", [{"version": 3}, {"version": 4}, {"keep_v3": True}])
+@pytest.mark.parametrize("shape", [{"version": 3}, {"version": 4}])
 def test_requirements_refused_for_a_shape_without_their_table(
     tmp_path: Path, sample_meta: Meta, shape: dict[str, object]
 ) -> None:
@@ -552,13 +533,36 @@ def test_requirements_refused_for_a_shape_without_their_table(
     )
 
 
-@pytest.mark.parametrize("shape", [{"version": 3}, {"version": 4}, {"keep_v3": True}])
+@pytest.mark.parametrize("shape", [{"version": 3}, {"version": 4}])
 def test_known_issues_refused_for_a_shape_without_their_table(
     tmp_path: Path, sample_meta: Meta, shape: dict[str, object]
 ) -> None:
     _assert_refused_untouched(
         tmp_path, sample_meta, "no known_issue table", known_issues=_known_issues(), **shape
     )
+
+
+# --- the row kind a refusal names ----------------------------------------------
+@pytest.mark.parametrize(
+    ("kwargs", "row"),
+    [
+        ({"nodes": [Node(id="a", kind="K"), Node(id="a", kind="K")]}, "node"),
+        ({"nodes": [Node(id="", kind="K")]}, "node"),
+        ({"nodes": [Node(id="a", kind="K", edges=["ghost"])]}, "node"),
+        ({"requirements": _requirements() * 2}, "requirement"),
+        ({"requirements": [_requirements()[0]], "version": 4}, "row"),
+        ({"known_issues": _known_issues() * 2}, "known issue"),
+        ({"known_issues": [KnownIssue(id="K-1", node_id="ghost", symptom="Hangs.")]}, "known issue"),
+    ],
+)
+def test_a_refusal_carries_the_kind_of_row_at_fault(
+    tmp_path: Path, sample_meta: Meta, kwargs: dict[str, object], row: str
+) -> None:
+    arguments = {"nodes": _nodes(), **kwargs}
+    nodes = arguments.pop("nodes")
+    with pytest.raises(BuildError) as raised:
+        build(tmp_path / "g.db", sample_meta, nodes, **arguments)  # type: ignore[arg-type]
+    assert raised.value.row == row
 
 
 # --- requirement and known-issue validation ----------------------------------

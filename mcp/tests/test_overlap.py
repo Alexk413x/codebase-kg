@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import random
 import sqlite3
 from collections.abc import Iterator
+from itertools import combinations
 from pathlib import Path
 from typing import Any, cast
 
@@ -314,11 +316,37 @@ def test_requirement_pairs_compare_the_unrounded_score(graph: Builder) -> None:
     assert requirement_pairs(conn, threshold=0.33334) == []
 
 
+def test_requirement_pairs_agree_with_every_pair_scored(graph: Builder) -> None:
+    rng = random.Random(7)
+    vocabulary = [f"word{n}" for n in range(14)]
+    requirements = [
+        _requirement(
+            f"R{n:02}",
+            " ".join(rng.sample(vocabulary, rng.randint(1, 8))),
+            " ".join(rng.sample(vocabulary, rng.randint(0, 6))) or None,
+        )
+        for n in range(40)
+    ]
+    conn = graph(requirements)
+    sets = [
+        (r.id, tokens(f"{r.title} {r.requirement}")) for r in sorted(requirements, key=lambda r: r.id)
+    ]
+    for threshold in (0.0, 0.1, 0.25, 0.4, 0.6, 0.9, 1.0):
+        scored = [
+            (round(jaccard(left, right), 4), a, b)
+            for (a, left), (b, right) in combinations(sets, 2)
+            if jaccard(left, right) >= threshold
+        ]
+        scored.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
+        expected = [{"a": a, "b": b, "score": score} for score, a, b in scored]
+        assert requirement_pairs(conn, threshold) == expected, threshold
+
+
 def test_requirement_pairs_sort_on_the_rounded_score(
     graph: Builder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conn = graph(
-        [_requirement("A", "low"), _requirement("B", "low"), _requirement("C", "high")]
+        [_requirement("A", "low"), _requirement("B", "low"), _requirement("C", "low high")]
     )
     monkeypatch.setattr(
         overlap, "jaccard", lambda a, b: 0.500002 if "high" in a | b else 0.500001

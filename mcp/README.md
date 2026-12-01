@@ -36,7 +36,7 @@ reads the arguments from stdin only when the argument is `-`; otherwise it never
 |---|---|
 | `kg_parity_gaps(status?)` | Nodes flagged `divergent` / `<codebase>-only` — the gap report as a query. |
 | `kg_stats()` | Counts by kind / section / parity, edge and anchor totals, isolated nodes, `generated` date, and `staleness` — the repo-wide count of mapped files that no longer match what the graph was built against, with the nodes that describe them. `requirements` holds `total`, `by_status`, `by_origin`, `by_link_state`, `nodes_serving`, `changed_nodes_serving_none` (drifted nodes that serve no requirement) and `known_issues` (`total`, `by_state`). |
-| `kg_validate()` | Advisory drift check against real source: ungreppable anchors, uncovered source files, counterpart problems. `requirement_issues` lists each requirement link of this graph that is not `confirmed` (`req_id`, `kind`, `node` or `target`, `state`, `message`, `counts_against_ok`); only a `broken` link counts against `ok`. It does not report known-issue state. Never blocks. |
+| `kg_validate()` | Advisory drift check against real source: ungreppable anchors, uncovered source files, counterpart problems. `requirement_issues` lists each requirement link of this graph that is not `confirmed` (`req_id`, `kind`, `node` or `target`, `state`, `message`, `severity`); only a `broken` link is an `error` and counts against `ok`, and every other state is a `warning`. It does not report known-issue state. Never blocks. |
 
 ## Writes
 

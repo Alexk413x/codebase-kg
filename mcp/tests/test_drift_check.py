@@ -274,9 +274,7 @@ def test_the_commit_hook_imports_one_implementation() -> None:
     assert commit_hook.analyze is g.analyze
     assert commit_hook.digests_for is g.digests_for
     assert commit_hook.drift_candidates is g.drift_candidates
-    assert commit_hook._rel_to_root is g._rel_to_root
-    assert commit_hook.read_requirement_links is g.read_requirement_links
-    assert commit_hook.requirements_by_path is g.requirements_by_path
+    assert commit_hook.requirements_on_changed is g.requirements_on_changed
 
 
 # --- the requirements on the staged files (SCHEMA.md §14.8) ------------------
@@ -505,13 +503,20 @@ def test_nothing_staged_lists_no_requirements(
 
 
 @pytest.mark.parametrize(
-    "failing", ["repo_staleness", "read_requirement_links", "requirements_by_path"]
+    ("module", "failing"),
+    [
+        (commit_hook, "repo_staleness"),
+        (commit_hook, "requirements_on_changed"),
+        (g, "read_requirement_links"),
+        (g, "requirements_by_path"),
+    ],
 )
 @pytest.mark.parametrize("error", [OSError, RuntimeError])
 def test_a_failure_inside_the_check_is_reported_and_exits_zero(
     repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    module: object,
     failing: str,
     error: type[Exception],
 ) -> None:
@@ -526,7 +531,7 @@ def test_a_failure_inside_the_check_is_reported_and_exits_zero(
     _stage(repo, "src/ui/Known.kt")
     monkeypatch.chdir(repo)
     monkeypatch.delenv("SKIP_KG", raising=False)
-    monkeypatch.setattr(commit_hook, failing, fail)
+    monkeypatch.setattr(module, failing, fail)
     assert commit_hook.main() == 0
     err = capsys.readouterr().err
     assert "[codebase-kg] commit check did not finish: boom" in err

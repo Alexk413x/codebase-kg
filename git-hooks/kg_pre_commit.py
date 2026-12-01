@@ -55,7 +55,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kg_pre_push import (
     _emit,
     _git,
-    _rel_to_root,
     analyze,
     digests_for,
     drift_candidates,
@@ -64,9 +63,8 @@ from kg_pre_push import (
     norm_root,
     parse_name_status,
     read_graph,
-    read_requirement_links,
     repo_staleness,
-    requirements_by_path,
+    requirements_on_changed,
     stale_nodes,
     standing_line,
 )
@@ -84,19 +82,11 @@ def staged_files() -> list[tuple[str, str]]:
 def _emit_requirements(db: Path, root: str, changed: list[tuple[str, str]]) -> None:
     if not changed:
         return
-    # `_rel_to_root` returns a path outside `root` unchanged, where it can equal an anchor.
-    staged = {
-        _rel_to_root(rel, root): rel
-        for _, rel in changed
-        if not root or rel.startswith(root + "/")
-    }
-    found = requirements_by_path(read_requirement_links(db), staged)
+    found = requirements_on_changed(db, root, changed)
     if not found:
         return
     msg = ["[codebase-kg] Requirements on staged files (kg_requirement shows each):"]
-    for key in sorted(found):
-        named = ", ".join(f"{req_id} ({title})" for req_id, title in found[key])
-        msg.append(f"[codebase-kg]   {staged[key]}: {named}")
+    msg += [f"[codebase-kg]   {rel}: {named}" for rel, named in found]
     print("\n".join(msg), file=sys.stderr)
 
 

@@ -373,7 +373,7 @@ def _link_issue(
         key: value,
         "state": state,
         "message": message,
-        "counts_against_ok": state == "broken",
+        "severity": "error" if state == "broken" else "warning",
     }
 
 
@@ -424,7 +424,7 @@ def link_report(monkeypatch: pytest.MonkeyPatch) -> None:
                 "target": target,
                 "state": "broken" if target.endswith("#gone") else "suspect",
                 "message": f"checked in {graph.path.name}",
-                "counts_against_ok": target.endswith("#gone"),
+                "severity": "error" if target.endswith("#gone") else "warning",
             }
             for req_id, kind, target in rows
         ]

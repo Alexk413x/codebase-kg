@@ -22,7 +22,7 @@ import sqlite3
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -41,18 +41,17 @@ from .schema import (
     PAGE_SIZE,
     REFERENCE_DDL,
     REFERENCE_TABLE,
+    REFERENCE_VERSION,
     REQUIREMENT_DDL,
     REQUIREMENT_FTS_TABLE,
     REQUIREMENT_LINK_TABLE,
     REQUIREMENT_TABLE,
+    REQUIREMENT_VERSION,
     SCHEMA_VERSION,
     split_identifier,
 )
 
 DanglingPolicy = Literal["error", "drop"]
-
-_REFERENCE_VERSION = 4
-_REQUIREMENT_VERSION = 5
 
 _RESERVED_META = frozenset(
     {"schema_version", "codebase", "root", "generated", "counterpart", "language", COVERS_KEY, EXEMPT_KEY}
@@ -72,7 +71,15 @@ class BuildReport:
 
 
 class BuildError(ValueError):
-    """The input cannot produce a valid graph. Nothing was written."""
+    """The input cannot produce a valid graph. Nothing was written.
+
+    `row` names the kind of row at fault: `node`, `requirement`, `known issue`, or `row`
+    when the refusal is about the build as a whole.
+    """
+
+    def __init__(self, message: str, row: str = "row") -> None:
+        super().__init__(message)
+        self.row = row
 
 
 def fts_text(node: Node) -> str:
@@ -182,16 +189,10 @@ def _validate(
     the one case with a policy, because migration legitimately needs to drop
     edges the old markdown graph accumulated.
     """
-    seen: dict[str, Node] = {}
-    dupes: set[str] = set()
-    for n in nodes:
-        if not n.id:
-            raise BuildError("node with an empty id")
-        if n.id in seen:
-            dupes.add(n.id)
-        seen[n.id] = n
-    if dupes:
-        raise BuildError(f"duplicate node ids: {', '.join(sorted(dupes))}")
+    if any(not n.id for n in nodes):
+        raise BuildError("node with an empty id", "node")
+    _refuse_duplicate_ids([n.id for n in nodes], "node")
+    seen = {n.id: n for n in nodes}
 
     ids = set(seen)
     for n in seen.values():
@@ -201,7 +202,7 @@ def _validate(
         n.tidy_parity_fields()
         issues = clean.node_problems(n)
         if issues:
-            raise BuildError(f"node '{n.id}': {'; '.join(issues)}")
+            raise BuildError(f"node '{n.id}': {'; '.join(issues)}", "node")
 
         kept: list[str] = []
         for dst in n.edges:
@@ -209,17 +210,13 @@ def _validate(
                 kept.append(dst)
                 continue
             if dangling == "error":
-                raise BuildError(f"node '{n.id}' has a dangling edge to '{dst}'")
+                raise BuildError(f"node '{n.id}' has a dangling edge to '{dst}'", "node")
             report.dropped_edges.append((n.id, dst))
         n.edges = sorted(dict.fromkeys(kept))
     return sorted(seen.values(), key=lambda n: n.id)
 
 
-def _target_version(version: int | None, keep_v3: bool) -> int:
-    if keep_v3:
-        if version not in (None, MIN_READABLE_VERSION):
-            raise BuildError(f"keep_v3=True conflicts with version {version}")
-        return MIN_READABLE_VERSION
+def _target_version(version: int | None) -> int:
     if version is None:
         return SCHEMA_VERSION
     if version not in range(MIN_READABLE_VERSION, SCHEMA_VERSION + 1):
@@ -237,9 +234,9 @@ def _check_shape(
     known_issues: list[KnownIssue],
 ) -> None:
     """Refuse rows that `version` has no table for, so a build never drops them silently."""
-    if version < _REFERENCE_VERSION and any(n.references for n in nodes):
+    if version < REFERENCE_VERSION and any(n.references for n in nodes):
         raise BuildError("a v3 graph has no reference table, so its nodes cannot carry references")
-    if version >= _REQUIREMENT_VERSION:
+    if version >= REQUIREMENT_VERSION:
         return
     for rows, table in ((requirements, REQUIREMENT_TABLE), (known_issues, KNOWN_ISSUE_TABLE)):
         if rows:
@@ -248,36 +245,47 @@ def _check_shape(
             )
 
 
-def _refuse_duplicate_ids(ids: list[str], what: str) -> None:
+def _refuse_duplicate_ids(ids: list[str], row: str) -> None:
     dupes = sorted(i for i, count in Counter(ids).items() if count > 1)
     if dupes:
-        raise BuildError(f"duplicate {what} ids: {', '.join(dupes)}")
+        raise BuildError(f"duplicate {row} ids: {', '.join(dupes)}", row)
 
 
 def _stored_target(link: RequirementLink) -> str | None:
     return None if link.target is None else links.normalize_target(link.target)
 
 
+def link_end(link: RequirementLink) -> str:
+    """The node id, or the normalized target, that `link` points at."""
+    return link.node_id if link.node_id is not None else links.normalize_target(link.target or "")
+
+
+def requirement_refusal(
+    req: Requirement, known_ids: Collection[str], has_node: Callable[[str], bool]
+) -> str | None:
+    """Why `req` cannot be stored, or None. `has_node` says whether a node id is in the graph."""
+    where = f"requirement '{req.id}'"
+    issues = clean.requirement_problems(req, known_ids)
+    if issues:
+        return f"{where}: {'; '.join(issues)}"
+    seen: set[tuple[str, str]] = set()
+    for link in req.links:
+        if link.node_id is not None and not has_node(link.node_id):
+            return f"{where} links to node '{link.node_id}', which is not in the graph"
+        end = link_end(link)
+        if (link.kind, end) in seen:
+            return f"{where} lists the {link.kind} link to '{end}' twice"
+        seen.add((link.kind, end))
+    return None
+
+
 def _validate_requirements(requirements: list[Requirement], node_ids: set[str]) -> None:
     _refuse_duplicate_ids([r.id for r in requirements], "requirement")
     known_ids = {r.id for r in requirements}
     for req in requirements:
-        issues = clean.requirement_problems(req, known_ids)
-        if issues:
-            raise BuildError(f"requirement '{req.id}': {'; '.join(issues)}")
-        seen: set[tuple[str, str | None]] = set()
-        for link in req.links:
-            if link.node_id is not None and link.node_id not in node_ids:
-                raise BuildError(
-                    f"requirement '{req.id}' links to node '{link.node_id}', "
-                    "which is not in the graph"
-                )
-            end = link.node_id if link.node_id is not None else _stored_target(link)
-            if (link.kind, end) in seen:
-                raise BuildError(
-                    f"requirement '{req.id}' lists the {link.kind} link to '{end}' twice"
-                )
-            seen.add((link.kind, end))
+        refusal = requirement_refusal(req, known_ids, node_ids.__contains__)
+        if refusal:
+            raise BuildError(refusal, "requirement")
 
 
 def _validate_known_issues(
@@ -288,10 +296,11 @@ def _validate_known_issues(
     for issue in known_issues:
         issues = clean.known_issue_problems(issue, known_ids)
         if issues:
-            raise BuildError(f"known issue '{issue.id}': {'; '.join(issues)}")
+            raise BuildError(f"known issue '{issue.id}': {'; '.join(issues)}", "known issue")
         if issue.node_id not in node_ids:
             raise BuildError(
-                f"known issue '{issue.id}' names node '{issue.node_id}', which is not in the graph"
+                f"known issue '{issue.id}' names node '{issue.node_id}', which is not in the graph",
+                "known issue",
             )
 
 
@@ -307,9 +316,9 @@ def _write(
     known_issues: list[KnownIssue],
 ) -> None:
     ddl = DDL
-    if version < _REFERENCE_VERSION:
+    if version < REFERENCE_VERSION:
         ddl = ddl.replace(REFERENCE_DDL, "")
-    if version < _REQUIREMENT_VERSION:
+    if version < REQUIREMENT_VERSION:
         ddl = ddl.replace(REQUIREMENT_DDL, "").replace(KNOWN_ISSUE_DDL, "")
     conn.executescript(ddl)
 
@@ -371,13 +380,13 @@ def _write(
             for link in links.dedupe(n.links)
         ],
     )
-    if version >= _REFERENCE_VERSION:
+    if version >= REFERENCE_VERSION:
         insert_references(conn, nodes)
     conn.executemany(
         "INSERT INTO node_fts (node_id, text) VALUES (?, ?)",
         [(n.id, fts_text(n)) for n in nodes],
     )
-    if version >= _REQUIREMENT_VERSION:
+    if version >= REQUIREMENT_VERSION:
         insert_requirements(conn, requirements)
         insert_known_issues(conn, known_issues)
 
@@ -454,7 +463,6 @@ def build(
     source_root: str | Path | None = None,
     sources: dict[str, str] | None = None,
     rebaseline: bool = False,
-    keep_v3: bool = False,
     requirements: Iterable[Requirement] = (),
     known_issues: Iterable[KnownIssue] = (),
     version: int | None = None,
@@ -470,7 +478,7 @@ def build(
     `version` is the schema shape to write and stamp, `SCHEMA_VERSION` when None.
     An older shape lets an edit to an older graph leave it at its version: 3 has
     no `reference`, requirement or known-issue tables, and 4 has no requirement
-    or known-issue tables. `keep_v3=True` means `version=3`.
+    or known-issue tables.
 
     Stored fingerprints and their reasons are written as given. A build never
     computes one (SCHEMA.md §14.4).
@@ -480,7 +488,7 @@ def build(
     """
     target = Path(path)
     report = BuildReport()
-    shape = _target_version(version, keep_v3)
+    shape = _target_version(version)
     ordered = _validate(list(nodes), dangling, report)
     rules = list(requirements)
     defects = list(known_issues)

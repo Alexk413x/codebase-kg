@@ -43,14 +43,15 @@ def test_round_trip_preserves_every_field() -> None:
         ),
         Node(id="b", kind="K", description="Other."),
     ]
-    meta2, nodes2, _ = codec.from_dict(codec.to_dict(meta, nodes))
+    decoded = codec.decode(codec.to_dict(meta, nodes))
+    meta2, nodes2 = decoded.meta, decoded.nodes
     assert meta2 == meta
     assert nodes2 == nodes
 
 
 def test_whole_file_anchor_survives_the_round_trip() -> None:
     nodes = [Node(id="a", kind="K", anchors=[Anchor("AndroidManifest.xml")])]
-    _, out, _ = codec.from_dict(codec.to_dict(Meta(), nodes))
+    out = codec.decode(codec.to_dict(Meta(), nodes)).nodes
     assert out[0].anchors == [Anchor("AndroidManifest.xml", None)]
 
 
@@ -65,7 +66,8 @@ def test_export_then_build_is_byte_identical(
         doc = codec.to_dict(g.meta, g.all_nodes(), g.sources())
     finally:
         g.close()
-    meta, nodes, sources = codec.from_dict(doc)
+    decoded = codec.decode(doc)
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     rebuilt = tmp_path / "code_graph.db"
     build(rebuilt, meta, nodes, sources=sources)
     assert rebuilt.read_bytes() == src.read_bytes()
@@ -73,46 +75,46 @@ def test_export_then_build_is_byte_identical(
 
 # --- tolerant decoding -------------------------------------------------------
 def test_missing_optional_fields_default() -> None:
-    _, nodes, _ = codec.from_dict({"nodes": [{"id": "a", "kind": "K"}]})
+    nodes = codec.decode({"nodes": [{"id": "a", "kind": "K"}]}).nodes
     n = nodes[0]
     assert n.description == "" and n.anchors == [] and n.edges == []
     assert n.parity is None and n.section == ""
 
 
 def test_a_bare_string_is_accepted_where_a_list_belongs() -> None:
-    _, nodes, _ = codec.from_dict({"nodes": [{"id": "a", "kind": "K", "edges": "b"}]})
+    nodes = codec.decode({"nodes": [{"id": "a", "kind": "K", "edges": "b"}]}).nodes
     assert nodes[0].edges == ["b"]
 
 
 def test_unknown_top_level_config_is_carried_not_dropped() -> None:
-    meta, _, _ = codec.from_dict({"team": "mobile", "nodes": []})
+    meta = codec.decode({"team": "mobile", "nodes": []}).meta
     assert meta.extra["team"] == "mobile"
 
 
 def test_whitespace_is_trimmed() -> None:
-    _, nodes, _ = codec.from_dict({"nodes": [{"id": "  a  ", "kind": " K "}]})
+    nodes = codec.decode({"nodes": [{"id": "  a  ", "kind": " K "}]}).nodes
     assert nodes[0].id == "a" and nodes[0].kind == "K"
 
 
 # --- rejection messages ------------------------------------------------------
 def test_non_object_top_level_rejected() -> None:
     with pytest.raises(codec.DecodeError, match="top level"):
-        codec.from_dict([])
+        codec.decode([])
 
 
 def test_missing_nodes_list_rejected() -> None:
     with pytest.raises(codec.DecodeError, match="`nodes` must be a list"):
-        codec.from_dict({"codebase": "x"})
+        codec.decode({"codebase": "x"})
 
 
 def test_node_without_an_id_names_its_position() -> None:
     with pytest.raises(codec.DecodeError, match="node 0: `id` is required"):
-        codec.from_dict({"nodes": [{"kind": "K"}]})
+        codec.decode({"nodes": [{"kind": "K"}]})
 
 
 def test_bad_field_type_names_the_node() -> None:
     with pytest.raises(codec.DecodeError, match="node 'a': `anchors` must be a list"):
-        codec.from_dict({"nodes": [{"id": "a", "kind": "K", "anchors": [1, 2]}]})
+        codec.decode({"nodes": [{"id": "a", "kind": "K", "anchors": [1, 2]}]})
 
 
 # --- build CLI ---------------------------------------------------------------
@@ -235,7 +237,7 @@ NESTED = {
 
 def test_meta_nested_under_a_meta_object_is_refused() -> None:
     with pytest.raises(codec.DecodeError) as exc:
-        codec.from_dict(NESTED)
+        codec.decode(NESTED)
     assert "top level" in str(exc.value)
 
 
@@ -243,7 +245,7 @@ def test_the_refusal_names_the_fields_to_move() -> None:
     """The author is an agent that just generated the file; the message has to
     be enough to fix it without a second attempt."""
     with pytest.raises(codec.DecodeError) as exc:
-        codec.from_dict(NESTED)
+        codec.decode(NESTED)
     message = str(exc.value)
     for field in ("codebase", "root", "generated"):
         assert field in message
@@ -261,20 +263,20 @@ def test_the_build_cli_refuses_it_too(tmp_path: Path, capsys: pytest.CaptureFixt
 
 def test_an_unknown_structured_key_is_named_rather_than_dropped() -> None:
     with pytest.raises(codec.DecodeError) as exc:
-        codec.from_dict({"codebase": "x", "settings": {"a": 1}, "nodes": []})
+        codec.decode({"codebase": "x", "settings": {"a": 1}, "nodes": []})
     assert "settings" in str(exc.value)
 
 
 def test_unknown_scalars_are_still_carried_as_config() -> None:
     """The permissive behaviour for scalars is deliberate and stays."""
-    meta, _, _ = codec.from_dict({"codebase": "x", "team": "platform", "nodes": []})
+    meta = codec.decode({"codebase": "x", "team": "platform", "nodes": []}).meta
     assert meta.extra["team"] == "platform"
 
 
 def test_comment_keys_are_still_ignored() -> None:
     """The authoring template uses `_`-prefixed keys as comments, including
     structured ones — they must not trip the new check."""
-    meta, _, _ = codec.from_dict({"codebase": "x", "_note": {"why": "a comment"}, "nodes": []})
+    meta = codec.decode({"codebase": "x", "_note": {"why": "a comment"}, "nodes": []}).meta
     assert "_note" not in meta.extra
 
 
@@ -338,7 +340,8 @@ def test_the_evals_fixture_graph_json_builds_the_fixture_database(tmp_path: Path
     from codebase_kg.writer import build
 
     fixtures = Path(__file__).resolve().parents[2] / "evals" / "fixtures"
-    meta, nodes, _ = codec.from_dict(json.loads((fixtures / "graph.json").read_text(encoding="utf-8")))
+    decoded = codec.decode(json.loads((fixtures / "graph.json").read_text(encoding="utf-8")))
+    meta, nodes = decoded.meta, decoded.nodes
     out = tmp_path / "g.db"
     build(out, meta, nodes, source_root=fixtures / "app" / "src")
     built, shipped = CodeGraph(out), CodeGraph(fixtures / "app" / "knowledge" / "code_graph.db")
@@ -463,12 +466,12 @@ def test_each_array_is_independent() -> None:
     assert "known_issues" not in only_rules and "requirements" in only_rules
 
 
-def test_from_dict_keeps_its_return_shape_and_accepts_rows() -> None:
+def test_decode_accepts_rows_without_putting_them_in_meta() -> None:
     meta, nodes = _meta_and_nodes()
     doc = codec.to_dict(meta, nodes, {"x.kt": SHA_A}, _requirements(), _known_issues())
-    result = codec.from_dict(doc)
-    assert result == (meta, nodes, {"x.kt": SHA_A})
-    assert "requirements" not in result[0].extra and "known_issues" not in result[0].extra
+    result = codec.decode(doc)
+    assert (result.meta, result.nodes, result.sources) == (meta, nodes, {"x.kt": SHA_A})
+    assert "requirements" not in result.meta.extra and "known_issues" not in result.meta.extra
 
 
 @pytest.mark.parametrize("value", [None, []])
@@ -701,9 +704,9 @@ def test_a_value_the_model_refuses_is_a_decode_error_naming_its_position(
     assert expected in message
 
 
-def test_from_dict_refuses_a_bad_row_too() -> None:
+def test_decode_refuses_a_bad_row_too() -> None:
     with pytest.raises(codec.DecodeError, match="did you mean 'title'"):
-        codec.from_dict({"nodes": [], "requirements": [_req(titel="x")]})
+        codec.decode({"nodes": [], "requirements": [_req(titel="x")]})
 
 
 def test_text_content_and_node_existence_are_not_checked() -> None:

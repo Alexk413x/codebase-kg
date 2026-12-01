@@ -172,6 +172,10 @@ class Reference:
         return d
 
 
+REQUIREMENT_STATUSES = ("planned", "partial", "done")
+REQUIREMENT_ORIGINS = ("stated", "inferred")
+
+
 class RequirementFormatError(ValueError):
     """A requirement, requirement link or known issue that a table CHECK refuses."""
 
@@ -256,7 +260,7 @@ class Requirement:
             )
         if self.requirement == "":
             raise RequirementFormatError(f"requirement {self.id}: `requirement` is empty")
-        if self.status not in ("planned", "partial", "done"):
+        if self.status not in REQUIREMENT_STATUSES:
             raise RequirementFormatError(
                 f"requirement {self.id}: status {self.status!r} must be "
                 "`planned`, `partial` or `done`"
@@ -265,7 +269,7 @@ class Requirement:
             raise RequirementFormatError(
                 f"requirement {self.id}: a `done` requirement cannot have a gap"
             )
-        if self.origin not in ("stated", "inferred"):
+        if self.origin not in REQUIREMENT_ORIGINS:
             raise RequirementFormatError(
                 f"requirement {self.id}: origin {self.origin!r} must be `stated` or `inferred`"
             )

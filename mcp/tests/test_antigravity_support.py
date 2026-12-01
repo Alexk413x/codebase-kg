@@ -160,7 +160,7 @@ def test_shell_calls_take_the_dialect_of_the_platform(repo: Path):
 def test_the_session_notice_becomes_an_injected_system_message(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    monkeypatch.setattr(agy.session_start, "advice", lambda _proj: "codebase-kg: wire this clone")
+    monkeypatch.setattr(agy.session_start, "advice", lambda _proj, _located=None: "codebase-kg: wire this clone")
     result = run({"hookEventName": "SessionStart", "cwd": str(repo), "conversationId": "c"}, capsys)
     assert result == {"injectSteps": [{"systemMessage": {"systemMessage": "codebase-kg: wire this clone"}}]}
 
@@ -168,7 +168,7 @@ def test_the_session_notice_becomes_an_injected_system_message(
 def test_a_session_with_no_notice_prints_nothing(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    monkeypatch.setattr(agy.session_start, "advice", lambda _proj: None)
+    monkeypatch.setattr(agy.session_start, "advice", lambda _proj, _located=None: None)
     assert run({"hookEventName": "SessionStart", "cwd": str(repo), "conversationId": "c"}, capsys) == {}
 
 

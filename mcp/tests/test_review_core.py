@@ -550,7 +550,8 @@ def test_a_self_edge_round_trips_through_export_and_build(tmp_path: Path) -> Non
         doc = codec.to_dict(g.meta, g.all_nodes(), g.sources())
     finally:
         g.close()
-    meta, nodes, sources = codec.from_dict(json.loads(json.dumps(doc)))
+    decoded = codec.decode(json.loads(json.dumps(doc)))
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     rebuilt = tmp_path / "again.db"
     report = writer.build(rebuilt, meta, nodes, sources=sources)
     assert report.edges == 3

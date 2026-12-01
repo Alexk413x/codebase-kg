@@ -642,6 +642,15 @@ def test_link_paths_are_sorted_and_distinct() -> None:
     assert g.link_paths([]) == []
 
 
+def test_link_paths_leave_out_links_without_a_fingerprint() -> None:
+    links = [
+        _hook_link(anchors=("a.kt",), fingerprint=None),
+        _hook_link(anchors=("b.kt",)),
+    ]
+
+    assert g.link_paths(links) == ["b.kt"]
+
+
 def test_requirements_by_path_lists_distinct_pairs_for_anchored_paths_only() -> None:
     links = [
         _hook_link(requirement_id="R-2", title="Second", anchors=("a.kt",)),
@@ -655,6 +664,33 @@ def test_requirements_by_path_lists_distinct_pairs_for_anchored_paths_only() -> 
         "b.kt": [("R-1", "First")],
     }
     assert g.requirements_by_path(links, []) == {}
+
+
+def test_requirements_on_changed_names_each_changed_file_and_skips_the_rest(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "code_graph.db"
+    build(
+        db,
+        Meta(codebase="x", root="src", generated="2026-07-30"),
+        [
+            Node(id="a", kind="K", anchors=[Anchor("a.kt", "A")]),
+            Node(id="b", kind="K", anchors=[Anchor("b.kt", "B")]),
+        ],
+        requirements=[
+            _requirement("R-2", ModelLink("implemented-by", node_id="a")),
+            _requirement(
+                "R-1", ModelLink("implemented-by", node_id="a"), ModelLink("tested-by", node_id="b")
+            ),
+        ],
+    )
+    changed = [("M", "src/b.kt"), ("A", "src/a.kt"), ("M", "src/other.kt"), ("M", "b.kt")]
+
+    assert g.requirements_on_changed(db, "src", changed) == [
+        ("src/a.kt", "R-1 (Title R-1), R-2 (Title R-2)"),
+        ("src/b.kt", "R-1 (Title R-1)"),
+    ]
+    assert g.requirements_on_changed(db, "src", []) == []
 
 
 # --- pre-push end to end -----------------------------------------------------
@@ -810,18 +846,15 @@ def test_a_failing_requirement_check_leaves_the_exit_code_alone(
     assert "staleness check did not run" not in err
 
 
-def test_repo_staleness_hands_back_the_digests_it_read(
-    repo: Path,
-) -> None:
+def test_repo_digests_are_keyed_by_anchor_path(repo: Path) -> None:
     tip = _commit_graph(repo, ORIGINAL)
     graph = g.read_graph(repo / "knowledge" / "code_graph.db")
     assert graph is not None
-    read: dict[str, str] = {}
 
-    split = g.repo_staleness(graph, "src", [tip], read)
-
-    assert split == ([], [], [])
-    assert read == {"ui/Known.kt": g.content_sha(ORIGINAL.encode("utf-8"))}
+    assert g.repo_digests(graph, "src", [tip]) == {
+        "ui/Known.kt": g.content_sha(ORIGINAL.encode("utf-8"))
+    }
+    assert g.repo_staleness(graph, "src", [tip]) == ([], [], [])
 
 
 # --- helpers -----------------------------------------------------------------

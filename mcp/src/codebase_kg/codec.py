@@ -64,7 +64,7 @@ def to_dict(
 ) -> dict[str, Any]:
     # Both shapes are defined once, on the model. Restating the field list here
     # is how an added field silently stops round-tripping: a test that feeds
-    # `to_dict` straight into `from_dict` cannot notice a field that `to_dict`
+    # `to_dict` straight into `decode` cannot notice a field that `to_dict`
     # never emitted in the first place.
     doc: dict[str, Any] = dict(meta.to_dict())
     if meta.extra:
@@ -110,11 +110,6 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
 
 def _json_key(field_name: str) -> str:
     return "node" if field_name == "node_id" else field_name
-
-
-def from_dict(doc: Any) -> tuple[Meta, list[Node], dict[str, str]]:
-    decoded = decode(doc)
-    return decoded.meta, decoded.nodes, decoded.sources
 
 
 def decode(doc: Any) -> Decoded:
@@ -186,11 +181,11 @@ def decode(doc: Any) -> Decoded:
         nodes=[_node_from_dict(raw, i) for i, raw in enumerate(raw_nodes)],
         sources=sources,
         requirements=[
-            _requirement_from_dict(raw, f"requirements[{i}]")
+            requirement_from_dict(raw, f"requirements[{i}]")
             for i, raw in enumerate(_rows(doc, "requirements"))
         ],
         known_issues=[
-            _known_issue_from_dict(raw, f"known_issues[{i}]")
+            known_issue_from_dict(raw, f"known_issues[{i}]")
             for i, raw in enumerate(_rows(doc, "known_issues"))
         ],
     )
@@ -206,7 +201,7 @@ def _rows(raw: dict[str, Any], key: str, where: str = "") -> list[Any]:
     return value
 
 
-def _requirement_from_dict(raw: Any, where: str) -> Requirement:
+def requirement_from_dict(raw: Any, where: str) -> Requirement:
     values = _row_values(raw, Requirement, where, ("id", "title", "requirement", "origin"))
     values["links"] = [
         _link_from_dict(link, f"{where}.links[{i}]")
@@ -222,7 +217,7 @@ def _link_from_dict(raw: Any, where: str) -> RequirementLink:
     return _row(RequirementLink, values, where)
 
 
-def _known_issue_from_dict(raw: Any, where: str) -> KnownIssue:
+def known_issue_from_dict(raw: Any, where: str) -> KnownIssue:
     values = _row_values(raw, KnownIssue, where, ("id", "node", "symptom"))
     return _row(KnownIssue, values, where)
 

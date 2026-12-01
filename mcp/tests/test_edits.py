@@ -530,7 +530,8 @@ def _rebuilt_bytes(db: Path, tmp_path: Path) -> bytes:
         doc = codec.to_dict(g.meta, g.all_nodes(), g.sources())
     finally:
         g.close()
-    meta, nodes, sources = codec.from_dict(doc)
+    decoded = codec.decode(doc)
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     conn = sqlite3.connect(str(db))
     try:
         (stamped,) = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -601,7 +602,7 @@ def test_a_v3_graph_stays_v3_until_a_reference_is_written(graph: Path, tmp_path:
     finally:
         g.close()
     v3 = tmp_path / "v3" / "code_graph.db"
-    build_graph(v3, meta, nodes, sources=sources, keep_v3=True)
+    build_graph(v3, meta, nodes, sources=sources, version=3)
 
     def stamp() -> tuple[str, bool]:
         conn = sqlite3.connect(str(v3))

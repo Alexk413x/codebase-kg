@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable, Mapping
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from . import links
-from .edit_core import Change, EditError, apply
+from .edit_core import Change, EditError, apply, read_committed
 from .edit_nodes import prune_sources
-from .requirement_peers import PeerSet
+from .requirement_peers import peer_requirement_links
 from .schema import (
     KNOWN_ISSUE_TABLE,
     REFERENCE_TABLE,
@@ -152,9 +151,7 @@ def _peer_requirement_links(
             external = [link for _, link in graph.external_links()]
         finally:
             graph.close()
-        with PeerSet(path, meta, external) as peers:
-            found = peers.requirement_links(ids)
-            warnings = peers.warnings
+        found, warnings = peer_requirement_links(path, ids, meta, external)
     except (StoreError, sqlite3.Error):
         # An unreadable graph gets its own refusal from the preview or from `apply`.
         return [], []
@@ -199,22 +196,6 @@ def _blocking_rows_message(impact: Mapping[str, Any]) -> str:
         f"the delete. Remove or re-point those rows first; cascade_inbound does not "
         f"remove them. Nothing was deleted."
     )
-
-
-def _preview(path: Path, ids: list[str]) -> dict[str, Any]:
-    """The same impact calculation, against the committed file, read-only.
-
-    A preview must never copy the graph: the point of `dry_run` is that nothing
-    can go wrong, and a code path that writes a temp file to tell you what a
-    delete would do has already done more than it promised.
-    """
-    try:
-        CodeGraph(path).close()
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            return _impact(conn, ids)
-    except (StoreError, sqlite3.Error) as exc:
-        raise EditError(f"cannot preview the delete: {exc}") from exc
 
 
 def _impact_notes(impact: Mapping[str, Any]) -> list[str]:
@@ -272,7 +253,7 @@ def delete_node(
         raise EditError("no node ids given")
 
     if dry_run:
-        impact = _preview(Path(path), wanted)
+        impact = read_committed(Path(path), lambda conn: _impact(conn, wanted))
         peer_rows, peer_warnings = _peer_requirement_links(Path(path), wanted)
         impact["peer_requirement_links"] = peer_rows
         return {

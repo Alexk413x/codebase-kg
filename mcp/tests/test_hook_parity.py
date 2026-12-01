@@ -646,8 +646,7 @@ def test_the_pre_push_digests_are_keyed_by_the_paths_the_package_fingerprints(
 
     graph = kg_pre_push.read_graph(db)
     assert graph is not None
-    digests: dict[str, str] = {}
-    kg_pre_push.repo_staleness(graph, "", ["HEAD"], digests)
+    digests = kg_pre_push.repo_digests(graph, "", ["HEAD"])
     links = kg_pre_push.read_requirement_links(db)
     package = CodeGraph(db)
     try:

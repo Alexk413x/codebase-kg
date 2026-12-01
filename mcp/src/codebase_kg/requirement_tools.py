@@ -7,19 +7,17 @@ still count (§14.6). A caller that already resolved the source base passes it a
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Collection, Iterable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from . import coverage, export, models, overlap, requirement_peers, schema, staleness
-from .store import CodeGraph, tokenize
+from .store import CodeGraph, fts_match, tokenize
 
 SIMILAR_LIMIT = 5
 _LOCAL = "."
-# Mirrors store._MIN_PREFIX (3), the shortest token that is matched as a prefix.
-_MIN_PREFIX = 3
 # Marks `source_base` as not passed, because None is a resolved answer.
 _NOT_PASSED: Any = object()
 _REQUIREMENT_KEYS = ("id", "title", "status", "kind", "state", "graph")
@@ -35,28 +33,42 @@ _REASONS = {
 
 
 class _Source:
-    """The files under this graph's source base, each hashed at most once."""
+    """The files under this graph's source base, each hashed at most once.
 
-    def __init__(self, base: Path | None) -> None:
+    `digests`, when given, holds every readable file of the graph: a file it lacks is
+    unreadable, and nothing is hashed again.
+    """
+
+    def __init__(self, base: Path | None, digests: Mapping[str, str] | None = None) -> None:
         self.base = base
+        self._known = digests
         self._read: dict[str, str | None] = {}
 
-    def link_fingerprint(
-        self, requirement: models.Requirement, paths: Iterable[str]
-    ) -> str | None:
+    def digests(self, paths: Iterable[str]) -> dict[str, str] | None:
         if self.base is None:
             return None
         wanted = set(paths)
+        if self._known is not None:
+            return staleness.every_digest(wanted, self._known)
         missing = wanted - self._read.keys()
         try:
             found = staleness.digest_tree(missing, self.base)
         except (OSError, ValueError):
             return None
         self._read.update((path, found.get(path)) for path in missing)
-        digests = {path: sha for path in wanted if (sha := self._read[path]) is not None}
-        if len(digests) < len(wanted):
+        return staleness.every_digest(wanted, self._read)
+
+    def link_fingerprint(
+        self, requirement: models.Requirement, paths: Iterable[str]
+    ) -> str | None:
+        digests = self.digests(paths)
+        if digests is None:
             return None
         return staleness.fingerprint(requirement.requirement, requirement.acceptance, digests)
+
+    def known_issue_fingerprint(self, paths: Iterable[str]) -> str | None:
+        digests = self.digests(paths)
+        return None if digests is None else staleness.known_issue_fingerprint(digests)
 
 
 class _Session:
@@ -65,30 +77,26 @@ class _Session:
     def __init__(
         self,
         graph: CodeGraph,
-        conn: sqlite3.Connection,
         peers: requirement_peers.PeerSet,
         repo_root: str | None,
         source_base: Path | None,
+        digests: Mapping[str, str] | None,
     ) -> None:
         self.graph = graph
-        self.conn = conn
         self.peers = peers
         self._repo_root = repo_root
         self._source_base = source_base
+        self._digests = digests
         self._nodes: dict[str, models.Node] = {}
         self._issue_states: dict[tuple[str, str | None], str] = {}
 
     @cached_property
-    def has_requirements(self) -> bool:
-        return schema.has_requirement_table(self.conn)
-
-    @cached_property
     def requirements(self) -> list[models.Requirement]:
-        return export.read_requirements(self.conn)
+        return self.graph.read(export.read_requirements)
 
     @cached_property
     def known_issues(self) -> list[models.KnownIssue]:
-        return export.read_known_issues(self.conn)
+        return self.graph.read(export.read_known_issues)
 
     @cached_property
     def source(self) -> _Source:
@@ -100,7 +108,7 @@ class _Session:
                 self.graph.anchor_paths(),
                 self._repo_root,
             )
-        return _Source(base)
+        return _Source(base, self._digests)
 
     def nodes(self, ids: Iterable[str | None]) -> dict[str, models.Node]:
         """Load the nodes named in `ids` and return every node loaded so far."""
@@ -115,6 +123,8 @@ class _Session:
         node: models.Node,
     ) -> str:
         """The state of a link from `requirement` to a node of this graph."""
+        if link.fingerprint is None:
+            return "unconfirmed"
         current = self.source.link_fingerprint(requirement, [a.path for a in node.anchors])
         return staleness.link_state(link.fingerprint, current)
 
@@ -148,9 +158,10 @@ class _Session:
             return []
         wanted = set(node_ids)
         nodes = self.nodes(wanted)
+        serving = self.graph.read(lambda conn: export.read_requirements(conn, wanted))
         rows = [
             _served_row(r, link, link.node_id, self.state(r, link), _LOCAL)
-            for r in self.requirements
+            for r in serving
             for link in r.links
             if link.node_id is not None and link.node_id in wanted
         ]
@@ -174,11 +185,12 @@ class _Session:
         key = (issue.node_id, issue.fingerprint)
         if key not in self._issue_states:
             node = self.nodes([issue.node_id]).get(issue.node_id)
-            base = self.source.base
-            state = "unchecked" if issue.fingerprint is None else "unverifiable"
-            if node is not None and base is not None:
-                state = staleness.known_issue_state(issue, node, base)
-            self._issue_states[key] = state
+            current = (
+                None
+                if node is None or issue.fingerprint is None
+                else self.source.known_issue_fingerprint(a.path for a in node.anchors)
+            )
+            self._issue_states[key] = staleness.issue_state(issue.fingerprint, current)
         return self._issue_states[key]
 
     def issue_rows(self, node_ids: Collection[str] | None = None) -> list[dict[str, str]]:
@@ -204,14 +216,11 @@ def _session(
     graph: CodeGraph,
     repo_root: str | None = None,
     source_base: Path | None = _NOT_PASSED,
+    digests: Mapping[str, str] | None = None,
 ) -> Iterator[_Session]:
     external = [link for _, link in graph.external_links()]
-    peers = requirement_peers.PeerSet(graph.path, graph.meta, external)
-    # `export` and `overlap` take a connection, and `CodeGraph` exposes none.
-    database = closing(sqlite3.connect(f"{graph.path.as_uri()}?mode=ro", uri=True))
-    with database as conn, peers:
-        conn.row_factory = sqlite3.Row
-        yield _Session(graph, conn, peers, repo_root, source_base)
+    with requirement_peers.PeerSet(graph.path, graph.meta, external) as peers:
+        yield _Session(graph, peers, repo_root, source_base, digests)
 
 
 def _peer_order(
@@ -298,7 +307,9 @@ def kg_requirement(
                 "found": False,
                 "id": id,
                 "error": f"no requirement has the id {id!r}",
-                "similar": overlap.nearest(session.conn, id, "", limit=SIMILAR_LIMIT),
+                "similar": graph.read(
+                    lambda conn: overlap.nearest(conn, id, "", limit=SIMILAR_LIMIT)
+                ),
             }
         session.nodes(link.node_id for link in requirement.links)
         links = [
@@ -309,12 +320,14 @@ def kg_requirement(
         return {
             "requirement": _requirement_row(requirement, state),
             "links": links,
-            "similar": overlap.nearest(
-                session.conn,
-                requirement.title,
-                requirement.requirement,
-                limit=SIMILAR_LIMIT,
-                exclude_id=id,
+            "similar": graph.read(
+                lambda conn: overlap.nearest(
+                    conn,
+                    requirement.title,
+                    requirement.requirement,
+                    limit=SIMILAR_LIMIT,
+                    exclude_id=id,
+                )
             ),
             "warnings": session.peers.warnings,
         }
@@ -342,12 +355,11 @@ def kg_overlaps(graph: CodeGraph, threshold: float = 0.4) -> dict[str, Any]:
     """Similar requirement pairs and possible duplicate implementations (§14.5)."""
     if not 0 <= threshold <= 1:
         return {"error": f"threshold must be between 0 and 1, not {threshold!r}"}
-    with _session(graph) as session:
-        return {
-            "threshold": threshold,
-            "requirement_pairs": overlap.requirement_pairs(session.conn, threshold),
-            "duplicate_implementations": overlap.duplicate_implementations(session.conn),
-        }
+    return {
+        "threshold": threshold,
+        "requirement_pairs": graph.read(lambda conn: overlap.requirement_pairs(conn, threshold)),
+        "duplicate_implementations": graph.read(overlap.duplicate_implementations),
+    }
 
 
 def kg_known_issues(
@@ -362,30 +374,6 @@ def kg_known_issues(
         return {"known_issues": session.issue_rows(node_ids)}
 
 
-def node_requirements(
-    graph: CodeGraph,
-    node_id: str,
-    repo_root: str | None = None,
-    *,
-    source_base: Path | None = _NOT_PASSED,
-) -> tuple[list[dict[str, str]], list[str]]:
-    """The requirements one node serves, and a warning for each peer skipped."""
-    with _session(graph, repo_root, source_base) as session:
-        rows = [_pick(row, _REQUIREMENT_KEYS) for row in session.served([node_id])]
-        return rows, session.peers.warnings
-
-
-def node_known_issues(
-    graph: CodeGraph,
-    node_id: str,
-    repo_root: str | None = None,
-    *,
-    source_base: Path | None = _NOT_PASSED,
-) -> list[dict[str, str]]:
-    with _session(graph, repo_root, source_base) as session:
-        return [_pick(row, _ISSUE_KEYS) for row in session.issue_rows([node_id])]
-
-
 def node_fields(
     graph: CodeGraph,
     node_ids: Collection[str],
@@ -393,7 +381,7 @@ def node_fields(
     *,
     source_base: Path | None = _NOT_PASSED,
 ) -> tuple[dict[str, dict[str, list[dict[str, str]]]], list[str]]:
-    """What `node_requirements` and `node_known_issues` give, for several nodes at once."""
+    """The requirements each node serves and its known issues, with a warning per peer skipped."""
     with _session(graph, repo_root, source_base) as session:
         fields: dict[str, dict[str, list[dict[str, str]]]] = {
             i: {"requirements": [], "known_issues": []} for i in node_ids
@@ -409,14 +397,14 @@ def search_requirements(graph: CodeGraph, query: str, limit: int = 10) -> list[d
     tokens = tokenize(query)
     if not tokens or limit <= 0:
         return []
-    # The expression `CodeGraph.search_ids` builds: quoting keeps input from being FTS syntax.
-    match = " OR ".join(f'"{t}"*' if len(t) >= _MIN_PREFIX else f'"{t}"' for t in tokens)
+    match = fts_match(tokens)
     fts = schema.REQUIREMENT_FTS_TABLE
-    with _session(graph) as session:
-        if not session.has_requirements:
+
+    def search(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        if not schema.has_requirement_table(conn):
             return []
         try:
-            rows = session.conn.execute(
+            return conn.execute(
                 f"SELECT r.id, r.title, r.status, bm25({fts}) AS rank FROM {fts}"
                 f" JOIN {schema.REQUIREMENT_TABLE} r ON r.id = {fts}.req_id"
                 f" WHERE {fts} MATCH ? ORDER BY rank, r.id LIMIT ?",
@@ -424,6 +412,7 @@ def search_requirements(graph: CodeGraph, query: str, limit: int = 10) -> list[d
             ).fetchall()
         except sqlite3.OperationalError:
             return []
+
     # FTS5 bm25 is near 1e-6 for a term found in most rows, so decimal places would give 0.
     return [
         {
@@ -432,7 +421,7 @@ def search_requirements(graph: CodeGraph, query: str, limit: int = 10) -> list[d
             "status": row["status"],
             "score": float(f"{-float(row['rank']):.6g}"),
         }
-        for row in rows
+        for row in graph.read(search)
     ]
 
 
@@ -442,23 +431,25 @@ def requirement_stats(
     changed_node_ids: Collection[str] = frozenset(),
     *,
     source_base: Path | None = _NOT_PASSED,
+    digests: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Requirement, link and known-issue counts; every key is present."""
-    by_status: dict[str, int] = dict.fromkeys(("planned", "partial", "done"), 0)
-    by_origin: dict[str, int] = dict.fromkeys(("stated", "inferred"), 0)
+    by_status: dict[str, int] = dict.fromkeys(models.REQUIREMENT_STATUSES, 0)
+    by_origin: dict[str, int] = dict.fromkeys(models.REQUIREMENT_ORIGINS, 0)
     by_link_state: dict[str, int] = dict.fromkeys(_LINK_STATES, 0)
     by_issue_state: dict[str, int] = dict.fromkeys(_ISSUE_STATES, 0)
     serving: set[str] = set()
     unserved_changes = 0
-    with _session(graph, repo_root, source_base) as session:
+    with _session(graph, repo_root, source_base, digests) as session:
         for requirement in session.requirements:
             by_status[requirement.status] += 1
             by_origin[requirement.origin] += 1
             serving.update(x.node_id for x in requirement.links if x.node_id is not None)
         for _, _, state in session.link_states():
             by_link_state[state] += 1
-        ids = session.conn.execute(f"SELECT id FROM {schema.NODE_TABLE}")
-        every_id = {row["id"] for row in ids}
+        every_id = graph.read(
+            lambda conn: {row["id"] for row in conn.execute(f"SELECT id FROM {schema.NODE_TABLE}")}
+        )
         named = session.peers.requirement_links(every_id)
         serving.update(node_id for node_id, links in named.items() if links)
         serving &= every_id
@@ -484,9 +475,10 @@ def requirement_issues(
     repo_root: str | None = None,
     *,
     source_base: Path | None = _NOT_PASSED,
+    digests: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Every link that is not confirmed; only a broken one counts against `ok`."""
-    with _session(graph, repo_root, source_base) as session:
+    """Every link that is not confirmed; only a broken one is an `error`, so counts against `ok`."""
+    with _session(graph, repo_root, source_base, digests) as session:
         issues = [
             {
                 "req_id": requirement.id,
@@ -497,7 +489,7 @@ def requirement_issues(
                     f"requirement {requirement.id}: the {link.kind} link to "
                     f"{link.node_id or link.target} is {state}: {_REASONS[state]}"
                 ),
-                "counts_against_ok": state == "broken",
+                "severity": "error" if state == "broken" else "warning",
             }
             for requirement, link, state in session.link_states()
             if state != "confirmed"

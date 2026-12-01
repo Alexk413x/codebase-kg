@@ -162,7 +162,7 @@ def test_the_narrowing_rule() -> None:
 # --- round trip --------------------------------------------------------------
 def test_the_json_round_trip_preserves_references_in_order() -> None:
     meta = Meta(codebase="x", root="", generated="2026-09-20")
-    _, out, _ = codec.from_dict(codec.to_dict(meta, _nodes()))
+    out = codec.decode(codec.to_dict(meta, _nodes())).nodes
     assert out == _nodes()
     assert [r.url for r in out[0].references] == [DOCS, RFC, DOCS]
 
@@ -178,7 +178,8 @@ def test_the_store_returns_what_was_built(db: Path) -> None:
 
 
 def test_export_then_build_is_byte_identical_with_references(db: Path, tmp_path: Path) -> None:
-    meta, nodes, sources = codec.from_dict(_export(db))
+    decoded = codec.decode(_export(db))
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     assert any(n.references for n in nodes)
     rebuilt = tmp_path / "rebuilt.db"
     build(rebuilt, meta, nodes, sources=sources)
@@ -199,7 +200,7 @@ def test_a_node_with_no_references_is_unchanged(db: Path) -> None:
 def test_a_bad_reference_names_its_node() -> None:
     doc = {"nodes": [{"id": "a", "kind": "K", "references": [{"title": "no url"}]}]}
     with pytest.raises(codec.DecodeError, match="node 'a'.*no `url`"):
-        codec.from_dict(doc)
+        codec.decode(doc)
 
 
 # --- a v3 graph --------------------------------------------------------------
@@ -246,7 +247,8 @@ def test_the_migrated_graph_is_what_a_fresh_build_would_be(
     v3_db: Path, repo: Path, tmp_path: Path
 ) -> None:
     upgrade.main([str(v3_db), "--source-root", str(repo)])
-    meta, nodes, sources = codec.from_dict(_export(v3_db))
+    decoded = codec.decode(_export(v3_db))
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     fresh = tmp_path / "fresh.db"
     build(fresh, meta, nodes, sources=sources)
     assert fresh.read_bytes() == v3_db.read_bytes()

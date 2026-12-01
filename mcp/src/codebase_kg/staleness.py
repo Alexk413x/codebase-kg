@@ -31,7 +31,7 @@ same file digest, so they are computed here too. Nothing here writes one.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -116,10 +116,17 @@ def _anchor_paths(node: Node) -> set[str]:
     return {anchor.path for anchor in node.anchors}
 
 
-def _every_digest(paths: set[str], digests: Mapping[str, str]) -> dict[str, str] | None:
-    if not paths <= digests.keys():
-        return None
-    return {path: digests[path] for path in paths}
+def every_digest(
+    paths: Collection[str], digests: Mapping[str, str | None]
+) -> dict[str, str] | None:
+    """The digest of each of `paths`, or None when one has no digest or a None one."""
+    found: dict[str, str] = {}
+    for path in paths:
+        sha = digests.get(path)
+        if sha is None:
+            return None
+        found[path] = sha
+    return found
 
 
 def anchored_digests(repo_root: Path, paths: Iterable[str]) -> dict[str, str] | None:
@@ -129,7 +136,7 @@ def anchored_digests(repo_root: Path, paths: Iterable[str]) -> dict[str, str] | 
     of `digest_tree`. The keys are the paths exactly as given.
     """
     wanted = set(paths)
-    return _every_digest(wanted, digest_tree(wanted, repo_root))
+    return every_digest(wanted, digest_tree(wanted, repo_root))
 
 
 # Stored fingerprints depend on this layout: a change turns every confirmed link
@@ -153,6 +160,13 @@ def known_issue_fingerprint(digests: Mapping[str, str]) -> str:
     return _framed_sha("known_issue", (), digests)
 
 
+def _node_fingerprint(
+    node: Node, repo_root: Path, make: Callable[[Mapping[str, str]], str]
+) -> str | None:
+    digests = anchored_digests(repo_root, _anchor_paths(node))
+    return None if digests is None else make(digests)
+
+
 def current_link_fingerprint(
     requirement: Requirement, node: Node, repo_root: Path
 ) -> str | None:
@@ -161,10 +175,11 @@ def current_link_fingerprint(
     None when a file of the node is out of reach. `repo_root` is as in
     `anchored_digests`.
     """
-    digests = anchored_digests(repo_root, _anchor_paths(node))
-    if digests is None:
-        return None
-    return fingerprint(requirement.requirement, requirement.acceptance, digests)
+    return _node_fingerprint(
+        node,
+        repo_root,
+        lambda digests: fingerprint(requirement.requirement, requirement.acceptance, digests),
+    )
 
 
 def current_known_issue_fingerprint(node: Node, repo_root: Path) -> str | None:
@@ -173,10 +188,7 @@ def current_known_issue_fingerprint(node: Node, repo_root: Path) -> str | None:
     None when a file of the node is out of reach. `repo_root` is as in
     `anchored_digests`.
     """
-    digests = anchored_digests(repo_root, _anchor_paths(node))
-    if digests is None:
-        return None
-    return known_issue_fingerprint(digests)
+    return _node_fingerprint(node, repo_root, known_issue_fingerprint)
 
 
 def link_state(stored: str | None, current: str | None) -> str:
@@ -223,7 +235,7 @@ def local_link_states(
     for requirement, link in local:
         state = "unverifiable"
         if link.node_id in paths:
-            digests = _every_digest(paths[link.node_id], readable)
+            digests = every_digest(paths[link.node_id], readable)
             current = (
                 None
                 if digests is None
@@ -234,6 +246,15 @@ def local_link_states(
     return out
 
 
+def issue_state(stored: str | None, current: str | None) -> str:
+    """One known issue's state from its stored and current fingerprints."""
+    if stored is None:
+        return "unchecked"
+    if current is None:
+        return "unverifiable"
+    return "checked" if current == stored else "recheck"
+
+
 def known_issue_state(issue: KnownIssue, node: Node, repo_root: Path) -> str:
     """`unchecked`, `unverifiable`, `checked` or `recheck` (SCHEMA.md §15).
 
@@ -241,10 +262,7 @@ def known_issue_state(issue: KnownIssue, node: Node, repo_root: Path) -> str:
     """
     if issue.fingerprint is None:
         return "unchecked"
-    current = current_known_issue_fingerprint(node, repo_root)
-    if current is None:
-        return "unverifiable"
-    return "checked" if current == issue.fingerprint else "recheck"
+    return issue_state(issue.fingerprint, current_known_issue_fingerprint(node, repo_root))
 
 
 def report(split: Staleness, nodes: list[str]) -> dict[str, Any]:
@@ -293,7 +311,9 @@ __all__ = [
     "current_known_issue_fingerprint",
     "current_link_fingerprint",
     "digest_tree",
+    "every_digest",
     "fingerprint",
+    "issue_state",
     "known_issue_fingerprint",
     "known_issue_state",
     "link_state",

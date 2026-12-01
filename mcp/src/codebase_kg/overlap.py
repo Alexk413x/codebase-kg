@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterator, Sequence
 from itertools import combinations
 
 from .schema import (
@@ -89,6 +90,29 @@ def nearest(
     return [{"id": id_, "title": title, "score": score} for score, id_, title in scored[:limit]]
 
 
+def _candidate_pairs(
+    sets: Sequence[tuple[str, frozenset[str]]], threshold: float
+) -> Iterator[tuple[int, int]]:
+    """The index pairs of `sets` that can score at `threshold` or more, `i < j`.
+
+    A positive threshold needs a shared token, and a pair scores at most the size of the
+    smaller set over the size of the larger.
+    """
+    if threshold <= 0:
+        yield from combinations(range(len(sets)), 2)
+        return
+    holders: dict[str, list[int]] = {}
+    for i, (_, words) in enumerate(sets):
+        for word in words:
+            holders.setdefault(word, []).append(i)
+    for i, (_, words) in enumerate(sets):
+        sharing = {j for word in words for j in holders[word] if j > i}
+        for j in sharing:
+            small, large = sorted((len(words), len(sets[j][1])))
+            if small / large >= threshold:
+                yield i, j
+
+
 def requirement_pairs(
     conn: sqlite3.Connection, threshold: float = 0.4
 ) -> list[dict[str, object]]:
@@ -100,10 +124,10 @@ def requirement_pairs(
     ).fetchall()
     sets = [(row[0], _requirement_tokens(row[1], row[2])) for row in rows]
     pairs: list[tuple[float, str, str]] = []
-    for (a, left), (b, right) in combinations(sets, 2):
-        score = jaccard(left, right)
+    for i, j in _candidate_pairs(sets, threshold):
+        score = jaccard(sets[i][1], sets[j][1])
         if score >= threshold:
-            pairs.append((round(score, 4), a, b))
+            pairs.append((round(score, 4), sets[i][0], sets[j][0]))
     pairs.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
     return [{"a": a, "b": b, "score": score} for score, a, b in pairs]
 

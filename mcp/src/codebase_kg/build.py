@@ -22,21 +22,6 @@ from .coverage import resolve_source_base
 
 DEFAULT_OUT = Path("knowledge") / "code_graph.db"
 
-# writer.BuildError carries no row kind, so these mirror the message prefixes writer.py raises.
-_REFUSAL_PREFIXES = {
-    "node": ("node ", "duplicate node ids"),
-    "requirement": ("requirement '", "duplicate requirement ids"),
-    "known issue": ("known issue '", "duplicate known issue ids"),
-}
-
-
-def _refused_kind(exc: writer.BuildError) -> str:
-    message = str(exc)
-    for kind, prefixes in _REFUSAL_PREFIXES.items():
-        if message.startswith(prefixes):
-            return kind
-    return "row"
-
 
 def _load(source: str) -> object:
     text = cli.read_stdin() if source == "-" else cli.decode_text(Path(source).read_bytes())
@@ -149,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     except writer.BuildError as exc:
         sys.stderr.write(
             f"[codebase-kg] refused to build: {exc}\n"
-            f"[codebase-kg] Nothing was written. Fix that {_refused_kind(exc)} and run again.\n"
+            f"[codebase-kg] Nothing was written. Fix that {exc.row} and run again.\n"
         )
         return 1
     except OSError as exc:

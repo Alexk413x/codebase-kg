@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from contextlib import closing
+from collections.abc import Collection
 from pathlib import Path
 
 from . import cli, codec
@@ -35,19 +35,38 @@ from .store import CodeGraph, StoreError, discover_graph
 DEFAULT_SOURCE = Path("knowledge") / "code_graph.db"
 
 
-def read_requirements(conn: sqlite3.Connection) -> list[Requirement]:
-    """Every requirement with its links; `conn` needs `sqlite3.Row` rows."""
+def read_requirements(
+    conn: sqlite3.Connection, linking: Collection[str] | None = None
+) -> list[Requirement]:
+    """Every requirement with its links; `conn` needs `sqlite3.Row` rows.
+
+    `linking` keeps the requirements with a link to one of those node ids.
+    """
     if not has_requirement_table(conn):
         return []
+    args: tuple[str, ...] = () if linking is None else tuple(linking)
+    marks = ",".join("?" * len(args))
+
+    def scoped(column: str) -> str:
+        if linking is None:
+            return ""
+        return (
+            f" WHERE {column} IN"
+            f" (SELECT req_id FROM {REQUIREMENT_LINK_TABLE} WHERE node_id IN ({marks}))"
+        )
+
     links: dict[str, list[RequirementLink]] = {}
     for row in conn.execute(
-        f"SELECT * FROM {REQUIREMENT_LINK_TABLE}"
-        " ORDER BY req_id, kind, coalesce(node_id, target)"
+        f"SELECT * FROM {REQUIREMENT_LINK_TABLE}{scoped('req_id')}"
+        " ORDER BY req_id, kind, coalesce(node_id, target)",
+        args,
     ):
         links.setdefault(row["req_id"], []).append(RequirementLink.from_row(row))
     return [
         Requirement.from_row(row, links=links.get(row["id"], []))
-        for row in conn.execute(f"SELECT * FROM {REQUIREMENT_TABLE} ORDER BY id")
+        for row in conn.execute(
+            f"SELECT * FROM {REQUIREMENT_TABLE}{scoped('id')} ORDER BY id", args
+        )
     ]
 
 
@@ -103,10 +122,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"[codebase-kg] no such node(s): {', '.join(missing)}\n")
         else:
             nodes = graph.all_nodes()
-        with closing(sqlite3.connect(f"{graph.path.as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            requirements = read_requirements(conn)
-            known_issues = read_known_issues(conn)
+        requirements = graph.read(read_requirements)
+        known_issues = graph.read(read_known_issues)
         doc = codec.to_dict(
             graph.meta,
             nodes,

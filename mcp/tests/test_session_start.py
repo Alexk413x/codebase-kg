@@ -33,6 +33,7 @@ GIT_HOOKS = PLUGIN / "git-hooks"
 sys.path.insert(0, str(HOOKS))
 
 import kg_session_start as hook
+from _shim_loader import load_checker
 
 pytestmark = pytest.mark.skipif(
     shutil.which("git") is None, reason="git is not installed"
@@ -669,12 +670,42 @@ def test_only_the_files_of_linked_nodes_are_digested(
 ) -> None:
     _requirements(repo, [_rule([_link("a"), _link("b")]), _rule([_link("a")], "R-2")])
     seen: list[bytes] = []
-    checker = hook._load_checker()
+    checker = load_checker()
     digest = checker.content_sha
     monkeypatch.setattr(checker, "content_sha", lambda data: seen.append(data) or digest(data))
-    monkeypatch.setattr(hook, "_load_checker", lambda: checker)
+    monkeypatch.setattr(hook, "load_checker", lambda: checker)
     assert hook.requirement_line(repo) is None
     assert sorted(seen) == [_code("a"), _code("b")]
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        [_rule([RequirementLink("implemented-by", node_id="a")])],
+        [_rule([])],
+        [],
+    ],
+    ids=["unconfirmed-only", "unlinked", "no-requirements"],
+)
+def test_the_checker_is_not_loaded_without_a_fingerprinted_link(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, requirements: list[Requirement]
+) -> None:
+    _requirements(repo, requirements)
+    monkeypatch.setattr(hook, "load_checker", lambda: pytest.fail("the checker was loaded"))
+    assert hook.requirement_line(repo) is None
+
+
+def test_only_fingerprinted_links_are_digested(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _requirements(repo, [_rule([_link("a"), RequirementLink("tested-by", node_id="b")])])
+    seen: list[bytes] = []
+    checker = load_checker()
+    digest = checker.content_sha
+    monkeypatch.setattr(checker, "content_sha", lambda data: seen.append(data) or digest(data))
+    monkeypatch.setattr(hook, "load_checker", lambda: checker)
+    assert hook.requirement_line(repo) is None
+    assert seen == [_code("a")]
 
 
 def test_no_graph_gives_no_requirement_line(tmp_path: Path) -> None:
@@ -691,7 +722,7 @@ def test_a_spent_budget_skips_the_requirement_line(
 ) -> None:
     _change(_requirements(repo, [_rule([_link("a")])]), "a")
     monkeypatch.setattr(hook, "_deadline", hook.time.monotonic() - 1)
-    monkeypatch.setattr(hook, "_load_checker", lambda: pytest.fail("the checker was loaded"))
+    monkeypatch.setattr(hook, "load_checker", lambda: pytest.fail("the checker was loaded"))
     assert hook.requirement_line(repo) is None
 
 
@@ -701,7 +732,7 @@ def test_a_deadline_that_passes_while_digesting_gives_no_partial_count(
     _change(_requirements(repo, [_rule([_link("a"), _link("b")])]), "a", "b")
     clock = [1000.0]
     digested: list[bytes] = []
-    checker = hook._load_checker()
+    checker = load_checker()
     digest = checker.content_sha
 
     def slow(data: bytes) -> str:
@@ -710,7 +741,7 @@ def test_a_deadline_that_passes_while_digesting_gives_no_partial_count(
         return digest(data)
 
     monkeypatch.setattr(checker, "content_sha", slow)
-    monkeypatch.setattr(hook, "_load_checker", lambda: checker)
+    monkeypatch.setattr(hook, "load_checker", lambda: checker)
     monkeypatch.setattr(hook.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(hook, "_deadline", clock[0] + hook.HOOK_BUDGET)
     assert hook.requirement_line(repo) is None
@@ -731,7 +762,7 @@ def test_a_checker_failure_keeps_the_other_lines(
     def broken() -> ModuleType:
         raise error
 
-    monkeypatch.setattr(hook, "_load_checker", broken)
+    monkeypatch.setattr(hook, "load_checker", broken)
     wiring = hook.advice(repo)
     assert wiring is not None
     assert hook.requirement_line(repo) is None

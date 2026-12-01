@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import sqlite3
-from collections import Counter
 from collections.abc import Iterable, Mapping
-from contextlib import closing
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from . import codec, edit_nodes, staleness, writer
-from .edit_core import Change, EditError, apply
+from .edit_core import (
+    Change,
+    EditError,
+    apply,
+    read_committed,
+    refuse_repeated_ids,
+    row_change,
+)
 from .models import KnownIssue, Node, RequirementFormatError
 from .schema import KNOWN_ISSUE_TABLE, has_known_issue_table
-from .store import CodeGraph, StoreError
 
 UPSERT_KEYS = ("id", "node", "symptom", "workaround", "url")
 _CONFIRM_ONLY_KEYS = ("fingerprint", "checked_reason")
@@ -69,11 +73,9 @@ def _merged(
         row["fingerprint"] = None
         row["checked_reason"] = ""
     try:
-        [issue] = codec.decode({"nodes": [], "known_issues": [row]}).known_issues
+        return codec.known_issue_from_dict(row, f"known issue '{issue_id}'")
     except codec.DecodeError as exc:
-        reason = str(exc).removeprefix("known_issues[0]: ")
-        raise EditError(f"known issue '{issue_id}': {reason}. Nothing was written.") from exc
-    return issue
+        raise EditError(f"{exc}. Nothing was written.") from exc
 
 
 def _delete_row(conn: sqlite3.Connection, issue_id: str) -> None:
@@ -87,28 +89,18 @@ def _store(
         return []
     _delete_row(conn, after.id)
     writer.insert_known_issues(conn, [after])
-    return [_change(before, after)]
+    return _change(before, after)
 
 
-def _change(before: KnownIssue | None, after: KnownIssue | None) -> Change:
-    old = {} if before is None else asdict(before)
-    new = {} if after is None else asdict(after)
-    action = "created" if before is None else "deleted" if after is None else "updated"
-    moved = {
-        f.name: (old.get(f.name), new.get(f.name))
-        for f in fields(KnownIssue)
-        if old.get(f.name) != new.get(f.name) and f.name != "id"
-    }
-    return Change(KNOWN_ISSUE_TABLE, (old or new)["id"], action, moved)
+def _change(before: KnownIssue | None, after: KnownIssue | None) -> list[Change]:
+    def row(issue: KnownIssue | None) -> dict[str, Any] | None:
+        if issue is None:
+            return None
+        return {name: value for name, value in asdict(issue).items() if value is not None}
 
-
-def _refuse_repeated(ids: list[str]) -> None:
-    repeated = sorted(i for i, count in Counter(ids).items() if count > 1)
-    if repeated:
-        raise EditError(
-            f"the same known issue appears twice in one call: {', '.join(repeated)}. "
-            "Nothing was written."
-        )
+    present = after or before
+    assert present is not None
+    return row_change(KNOWN_ISSUE_TABLE, present.id, row(before), row(after), skip=("id",))
 
 
 def _checked_id(patch: object) -> str:
@@ -134,7 +126,7 @@ def upsert_known_issue(
     if not patches:
         raise EditError("no known issues given")
     ids = [_checked_id(patch) for patch in patches]
-    _refuse_repeated(ids)
+    refuse_repeated_ids(ids, "known issue")
 
     def mutate(conn: sqlite3.Connection) -> list[Change]:
         changes = edit_nodes.ensure_requirement_tables(conn)
@@ -157,13 +149,7 @@ def _all_existing(conn: sqlite3.Connection, ids: list[str]) -> list[KnownIssue]:
 
 
 def _preview(path: Path, ids: list[str]) -> dict[str, Any]:
-    try:
-        CodeGraph(path).close()  # refuses a file that is not a graph this server speaks
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            issues = _all_existing(conn, ids)
-    except (StoreError, sqlite3.Error) as exc:
-        raise EditError(f"cannot preview the delete: {exc}") from exc
+    issues = read_committed(path, lambda conn: _all_existing(conn, ids))
     return {
         "ok": True,
         "written": False,
@@ -184,7 +170,7 @@ def delete_known_issue(
     wanted = [_required_id(i) for i in ids]
     if not wanted:
         raise EditError("no known issue ids given")
-    _refuse_repeated(wanted)
+    refuse_repeated_ids(wanted, "known issue")
     wanted.sort()
     if dry_run:
         return _preview(Path(path), wanted)
@@ -193,7 +179,7 @@ def delete_known_issue(
         changes = edit_nodes.ensure_requirement_tables(conn)
         for issue in _all_existing(conn, wanted):
             _delete_row(conn, issue.id)
-            changes.append(_change(issue, None))
+            changes += _change(issue, None)
         return changes
 
     out = apply(path, mutate)
@@ -230,8 +216,8 @@ def confirm_known_issue(
         if fingerprint is None:
             raise _unfingerprintable(issue_id, node, "a file it anchors cannot be read")
         checked = replace(current, fingerprint=fingerprint, checked_reason=evidence)
-        states["state_before"] = staleness.known_issue_state(current, node, base)
-        states["state_after"] = staleness.known_issue_state(checked, node, base)
+        states["state_before"] = staleness.issue_state(current.fingerprint, fingerprint)
+        states["state_after"] = staleness.issue_state(checked.fingerprint, fingerprint)
         return changes + _store(conn, current, checked)
 
     return {**apply(path, mutate), **states}

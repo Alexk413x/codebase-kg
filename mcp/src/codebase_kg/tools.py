@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
@@ -157,11 +157,11 @@ def kg_node(graph: CodeGraph, id: str, repo_root: str | None = None) -> dict[str
     out: dict[str, Any] = n.to_dict()
     out["found"] = True
     out["inbound_edges"] = graph.inbound(id)
-    base = _resolve_source_base(graph, repo_root)
-    out["requirements"], warnings = requirement_tools.node_requirements(
-        graph, id, source_base=base
+    fields, warnings = requirement_tools.node_fields(
+        graph, [id], source_base=_resolve_source_base(graph, repo_root)
     )
-    out["known_issues"] = requirement_tools.node_known_issues(graph, id, source_base=base)
+    out["requirements"] = fields[id]["requirements"]
+    out["known_issues"] = fields[id]["known_issues"]
     if warnings:
         out["warnings"] = [*out.get("warnings", []), *warnings]
     return out
@@ -411,16 +411,17 @@ def repo_staleness(graph: CodeGraph, repo_root: str | None = None) -> dict[str, 
     return _staleness_at(graph, _resolve_source_base(graph, repo_root))[0]
 
 
-def _staleness_at(graph: CodeGraph, base: Path | None) -> tuple[dict[str, Any], list[str]]:
-    """The staleness report, and every stale node rather than the report's sample."""
+def _staleness_at(
+    graph: CodeGraph, base: Path | None
+) -> tuple[dict[str, Any], list[str], dict[str, str]]:
+    """The staleness report, every stale node rather than the report's sample, and the digests."""
     if base is None:
-        return staleness.unchecked("no source tree found for the graph's anchors"), []
+        return staleness.unchecked("no source tree found for the graph's anchors"), [], {}
     anchored = graph.anchor_paths()
-    split = staleness.classify(
-        anchored, graph.sources(), staleness.digest_tree(anchored, base)
-    )
+    digests = staleness.digest_tree(anchored, base)
+    split = staleness.classify(anchored, graph.sources(), digests)
     stale_nodes = graph.node_ids_for_paths(split.stale)
-    return staleness.report(split, stale_nodes), stale_nodes
+    return staleness.report(split, stale_nodes), stale_nodes, digests
 
 
 def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
@@ -429,7 +430,7 @@ def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
     isolated = graph.isolated_ids(limit=20)
     isolated_total = graph.isolated_count()
     base = _resolve_source_base(graph, repo_root)
-    drift, changed = _staleness_at(graph, base)
+    drift, changed, digests = _staleness_at(graph, base)
     return {
         "codebase": meta.codebase,
         "root": meta.root,
@@ -448,7 +449,7 @@ def kg_stats(graph: CodeGraph, repo_root: str | None = None) -> dict[str, Any]:
         # `kg_validate` returns this same block from the same helper.
         "staleness": drift,
         "requirements": requirement_tools.requirement_stats(
-            graph, changed_node_ids=set(changed), source_base=base
+            graph, changed_node_ids=set(changed), source_base=base, digests=digests
         ),
     }
 
@@ -507,6 +508,7 @@ class AnchorCheck:
         default_factory=lambda: staleness.Staleness([], [], [])
     )
     stale_nodes: list[str] = field(default_factory=list)
+    digests: dict[str, str] = field(default_factory=dict)
 
 
 _CHANGED_ISSUE = (
@@ -595,6 +597,7 @@ def _check_anchors(graph: CodeGraph, base: Path, cache: SourceCache | None = Non
                 {"node": node_id, "anchor": str(anchor), "issue": "symbol not found in file"}
             )
 
+    out.digests = current
     out.split = staleness.classify(graph.anchor_paths(), graph.sources(), current)
     out.unhashed = len(out.split.unbaselined)
     stale = set(out.split.stale)
@@ -699,9 +702,11 @@ def kg_validate(
     # Only the *provably broken* external links count against `ok`. An absent
     # peer graph does not: cartographer is an optional install, and failing here
     # would make it mandatory by the back door (GRAPH-LINKS.md §4).
-    broken_links = [i for i in external_link_issues if i["severity"] == "error"]
-    requirement_issues = requirement_tools.requirement_issues(graph, source_base=base)
-    broken_requirements = [i for i in requirement_issues if i["counts_against_ok"]]
+    broken_links = [i for i in external_link_issues if is_error(i)]
+    requirement_issues = requirement_tools.requirement_issues(
+        graph, source_base=base, digests=checks.digests
+    )
+    broken_requirements = [i for i in requirement_issues if is_error(i)]
     ok = not (
         counterpart_issues or description_issues or checks.issues or cov.gaps or broken_links
         or reference_issues or broken_requirements
@@ -752,6 +757,11 @@ ISSUE_LISTS = (
 )
 
 
+def is_error(issue: Mapping[str, Any]) -> bool:
+    """Whether a finding that carries a `severity` counts against `ok`."""
+    return issue.get("severity") == "error"
+
+
 def cap_issues(report: dict[str, Any], limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
     """For the MCP tool only: `edits.py` compares complete reports before and
     after a write, so `kg_validate` itself must keep returning every issue."""
@@ -762,7 +772,7 @@ def cap_issues(report: dict[str, Any], limit: int = DEFAULT_LIMIT) -> dict[str, 
         items = report[key]
         counts[key] = len(items)
         if len(items) > limit:
-            out[key] = sorted(items, key=lambda i: not i.get("counts_against_ok"))[:limit]
+            out[key] = sorted(items, key=lambda i: not is_error(i))[:limit]
             cut.append(key)
     out["issue_counts"] = counts
     out["truncated"] = bool(cut)
@@ -890,6 +900,7 @@ def _check_counterpart(
 __all__ = [
     "cap_issues",
     "coverage_report",
+    "is_error",
     "kg_find_by_kind",
     "kg_find_by_link",
     "kg_find_by_path",
