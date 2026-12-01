@@ -199,6 +199,12 @@ def test_one_node_cannot_give_one_target_two_kinds(conn) -> None:
         ("cartographer_graph.db#rpn-main", "cartographer_graph.db#rpn-main"),
         (r"sub\dir\g.db#node", "sub/dir/g.db#node"),
         ("knowledge/cartographer_graph.db#x", "cartographer_graph.db#x"),
+        ("./cartographer_graph.db#x", "cartographer_graph.db#x"),
+        ("sub//./dir/g.db#x", "sub/dir/g.db#x"),
+        ("./knowledge/g.db#x", "g.db#x"),
+        ("../../peer/./knowledge//g.db#x", "../../peer/knowledge/g.db#x"),
+        ("../g.db#x", "../g.db#x"),
+        ("g.db#a/./b//c", "g.db#a/./b//c"),
     ],
 )
 def test_a_target_is_stored_in_one_canonical_form(raw, expected) -> None:
@@ -207,7 +213,22 @@ def test_a_target_is_stored_in_one_canonical_form(raw, expected) -> None:
     assert ExternalLink(raw).target == expected
 
 
-@pytest.mark.parametrize("bad", ["g.db", "#x", "g.db#", ""])
+def test_external_links_that_differ_only_by_dot_segments_collapse() -> None:
+    assert links.dedupe([ExternalLink("g.db#x"), ExternalLink("./g.db#x")]) == [
+        ExternalLink("g.db#x")
+    ]
+    assert links.split_target("./g.db#x") == ("g.db", "x")
+
+
+def test_a_dot_segment_target_resolves(
+    tmp_path: Path,
+) -> None:
+    _screen_graph(tmp_path / "g.db", ["x"], table="node", declare=False)
+    assert links.resolve(tmp_path, "./g.db#x") is Resolution.OK
+    assert links.resolve(tmp_path, ".//g.db#nope") is Resolution.DANGLING
+
+
+@pytest.mark.parametrize("bad", ["g.db", "#x", "g.db#", "", "./#x", "./g.db#"])
 def test_a_target_missing_either_half_is_refused(bad) -> None:
     with pytest.raises(LinkError):
         links.split_target(bad)

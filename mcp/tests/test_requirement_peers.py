@@ -262,18 +262,20 @@ def test_a_malformed_or_absolute_target_is_broken(here: Path, target: str) -> No
     assert _state(_requirement(), here, target) == "broken"
 
 
-@pytest.mark.parametrize("stored", STORED)
-def test_an_absent_peer_is_unverifiable(here: Path, stored: str | None) -> None:
+@pytest.mark.parametrize(("stored", "state"), STORED_STATES)
+def test_an_absent_peer_follows_the_stored_fingerprint(
+    here: Path, stored: str | None, state: str
+) -> None:
     assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.PEER_ABSENT,
         None,
     )
-    assert _state(_requirement(), here, PEER_TARGET, stored) == "unverifiable"
+    assert _state(_requirement(), here, PEER_TARGET, stored) == state
 
 
-@pytest.mark.parametrize("stored", STORED)
-def test_a_peer_that_is_not_a_database_is_unverifiable(
-    here: Path, tmp_path: Path, stored: str | None
+@pytest.mark.parametrize(("stored", "state"), STORED_STATES)
+def test_a_peer_that_is_not_a_database_follows_the_stored_fingerprint(
+    here: Path, tmp_path: Path, stored: str | None, state: str
 ) -> None:
     peer = _graph_path(tmp_path, "there")
     peer.parent.mkdir(parents=True)
@@ -282,27 +284,27 @@ def test_a_peer_that_is_not_a_database_is_unverifiable(
         Resolution.PEER_UNREADABLE,
         None,
     )
-    assert _state(_requirement(), here, PEER_TARGET, stored) == "unverifiable"
+    assert _state(_requirement(), here, PEER_TARGET, stored) == state
 
 
-@pytest.mark.parametrize("stored", STORED)
+@pytest.mark.parametrize(("stored", "state"), STORED_STATES)
 def test_an_empty_database_peer_is_unreadable(
-    here: Path, tmp_path: Path, stored: str | None
+    here: Path, tmp_path: Path, stored: str | None, state: str
 ) -> None:
     _sql(_graph_path(tmp_path, "there"), "CREATE TABLE unrelated (x);")
     assert requirement_peers.target_fingerprint(_requirement(), PEER_TARGET, here) == (
         Resolution.PEER_UNREADABLE,
         None,
     )
-    assert _state(_requirement(), here, PEER_TARGET, stored) == "unverifiable"
+    assert _state(_requirement(), here, PEER_TARGET, stored) == state
 
 
-@pytest.mark.parametrize("stored", STORED)
-def test_a_peer_path_the_filesystem_rejects_is_unverifiable(
-    here: Path, stored: str | None
+@pytest.mark.parametrize(("stored", "state"), STORED_STATES)
+def test_a_peer_path_the_filesystem_rejects_follows_the_stored_fingerprint(
+    here: Path, stored: str | None, state: str
 ) -> None:
     target = f"{'x' * 5000}.db#adder"
-    assert _state(_requirement(), here, target, stored) == "unverifiable"
+    assert _state(_requirement(), here, target, stored) == state
 
 
 @pytest.mark.parametrize(
@@ -384,13 +386,10 @@ def _anchor_rows(path: str) -> str:
 @pytest.mark.parametrize(
     "script",
     [
-        _entity("screen"),
-        _entity("screen") + _anchor_rows("'add.py'"),
-        _entity("node"),
         _entity("node") + "CREATE TABLE anchor (node_id TEXT, path TEXT);",
         _entity("node") + _anchor_rows("x'00ff'"),
     ],
-    ids=["screen", "screen-with-anchor", "no-anchor-table", "odd-anchor-table", "blob-path"],
+    ids=["no-anchor-table", "blob-path"],
 )
 @pytest.mark.parametrize(("stored", "state"), STORED_STATES)
 def test_a_peer_that_cannot_be_fingerprinted_follows_the_stored_fingerprint(
@@ -403,6 +402,33 @@ def test_a_peer_that_cannot_be_fingerprinted_follows_the_stored_fingerprint(
         None,
     )
     assert _state(_requirement(), here, PEER_TARGET, stored) == state
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        _entity("screen"),
+        _entity("screen") + _anchor_rows("'add.py'"),
+        _entity("screen") + "INSERT INTO meta VALUES ('node_table', 'screen');",
+        _entity("node") + "CREATE TABLE anchor (node_id TEXT, ord INTEGER, path TEXT, symbol TEXT);",
+    ],
+    ids=["screen", "screen-with-anchor", "declared-screen", "node-without-anchors"],
+)
+def test_a_node_with_no_source_files_is_fingerprinted_by_the_requirement_text(
+    here: Path, tmp_path: Path, script: str
+) -> None:
+    _sql(_graph_path(tmp_path, "there"), script)
+    requirement = _requirement()
+    text_only = staleness.fingerprint(requirement.requirement, requirement.acceptance, {})
+    assert requirement_peers.target_fingerprint(requirement, PEER_TARGET, here) == (
+        Resolution.OK,
+        text_only,
+    )
+    assert _state(requirement, here, PEER_TARGET) == "unconfirmed"
+    assert _state(requirement, here, PEER_TARGET, text_only) == "confirmed"
+    assert _state(requirement, here, PEER_TARGET, "a" * 64) == "suspect"
+    changed = replace(requirement, acceptance="The total test and the audit pass.")
+    assert _state(changed, here, PEER_TARGET, text_only) == "suspect"
 
 
 @pytest.mark.parametrize(
@@ -707,7 +733,8 @@ def test_a_symlink_loop_peer_warns(here: Path) -> None:
     rows, warnings = _requirements_for(here, peers="loop.db")
     assert rows == []
     assert len(warnings) == 1
-    assert _state(_requirement(), here, "loop.db#adder") == "unverifiable"
+    assert _state(_requirement(), here, "loop.db#adder") == "unconfirmed"
+    assert _state(_requirement(), here, "loop.db#adder", "a" * 64) == "unverifiable"
 
 
 def test_the_graph_itself_is_never_its_own_peer(tmp_path: Path) -> None:
@@ -966,6 +993,7 @@ def test_target_state_agrees_with_the_wrapper(
     (tmp_path / "partial" / "sum.py").unlink()
     requirement = _requirement()
     current = _confirm(requirement, here)
+    text_only = staleness.fingerprint(requirement.requirement, requirement.acceptance, {})
     old = "a" * 64
     cases = [
         (PEER_TARGET, current, "confirmed"),
@@ -978,7 +1006,9 @@ def test_target_state_agrees_with_the_wrapper(
         ("garbage.db#adder", old, "unverifiable"),
         ("unrelated.db#adder", old, "unverifiable"),
         ("undeclared.db#adder", old, "unverifiable"),
-        ("legacy.db#adder", old, "unverifiable"),
+        ("legacy.db#adder", old, "suspect"),
+        ("legacy.db#adder", None, "unconfirmed"),
+        ("legacy.db#adder", text_only, "confirmed"),
         ("odd.db#adder", old, "unverifiable"),
         ("../../partial/knowledge/code_graph.db#adder", old, "unverifiable"),
         (f"{'x' * 5000}.db#adder", old, "unverifiable"),
@@ -992,6 +1022,30 @@ def test_target_state_agrees_with_the_wrapper(
             assert peers.target_fingerprint(
                 requirement, target
             ) == requirement_peers.target_fingerprint(requirement, target, here), target
+
+
+def test_a_peer_entry_through_an_absent_directory_is_absent_as_a_target_is(
+    here: Path, tmp_path: Path
+) -> None:
+    _peer_with_requirements(
+        tmp_path, "there", _requirement("RULE-1", _implements(HERE_TARGET))
+    )
+    detour = f"nowhere/../{PEER_ENTRY}"
+
+    rows, warnings = _requirements_for(here, peers=detour)
+
+    assert rows == []
+    assert len(warnings) == 1
+    assert "not in this repo" in warnings[0]
+    with PeerSet(here, _meta(peers=detour)) as peers:
+        assert peers.target_fingerprint(_requirement(), f"{detour}#screen_total") == (
+            Resolution.PEER_ABSENT,
+            None,
+        )
+    assert requirement_peers.peer_paths(_meta(peers=detour), here, []) == _resolved(
+        tmp_path, "there"
+    )
+    assert len(_requirements_for(here)[0]) == 1
 
 
 def test_a_target_through_an_absent_directory_matches_resolve_after_the_peer_is_open(

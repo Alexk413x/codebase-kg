@@ -140,7 +140,7 @@ def _calc_graph(
             "RULE-2",
             "Rounding is stable",
             _link("adder", fingerprint=OTHER_FINGERPRINT),
-            _link(target=f"{GONE_ENTRY}#adder", kind="tested-by"),
+            _link(target=f"{GONE_ENTRY}#adder", kind="tested-by", fingerprint=OTHER_FINGERPRINT),
         ),
         *more_rules,
     ]

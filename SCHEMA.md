@@ -334,7 +334,7 @@ It was never right for "fix one description". For that there are the **write too
 | tool | does |
 |---|---|
 | `kg_upsert_node(nodes)` | creates or updates node(s); only the keys supplied change |
-| `kg_delete_node(ids, dry_run, cascade_inbound)` | previews the cascade, then deletes |
+| `kg_delete_node(ids, dry_run, cascade_inbound)` | previews the cascade, then deletes. Requirement links in peer graphs that name the node do not block the delete. The preview and the result list them as `peer_requirement_links`, and they turn `broken` in the peer. |
 | `kg_add_link` / `kg_remove_link` | one `external_link` row (§12) |
 | `kg_add_reference` / `kg_remove_reference` | one `reference` row (§13) |
 | `kg_upsert_requirement` / `kg_delete_requirement` | requirement rows and their links (§14) |
@@ -459,8 +459,9 @@ CREATE TABLE external_link (
 CREATE INDEX external_link_target ON external_link(target);
 ```
 
-- `target` is `<db-file>#<node-id>`. The writer stores it with forward slashes and strips a leading
-  `knowledge/`.
+- `target` is `<db-file>#<node-id>`. The writer stores it with forward slashes, strips a leading
+  `knowledge/`, and collapses `./` segments and doubled slashes in `<db-file>`, as for an anchor
+  path (§6.1). A leading `..` stays.
 - `<db-file>` is relative to the `knowledge/` directory that holds the graph. It may not be absolute
   (a leading slash, a drive letter or a UNC path). An absolute path breaks on the next clone. A
   relative path may use `..` to reach a sibling checkout, as in `../../other-repo/knowledge/code_graph.db`.
@@ -639,7 +640,8 @@ writer builds it, as it builds `node_fts` (§6.4).
 The cleaner (§5.1) runs on `title`, `requirement`, `acceptance`, `why` and `gap`. It refuses
 dates and change narrative in every column. It refuses ticket ids too, with one exception: a
 token that equals the id of a requirement in the same graph is a cross-reference, not a
-ticket. `id` is not scanned.
+ticket. The match ignores `.` and `-` at either end of the token, so `RULE-66.` and
+`...RULE-66` cite `RULE-66`. `id` is not scanned.
 
 ### 14.3 Fingerprints and link states
 
@@ -650,6 +652,8 @@ A link's fingerprint is a SHA-256 over two inputs:
    suspect.
 2. The digest of each file the linked node anchors, sorted by path. The digest is the one
    `staleness.py` computes (§6.3), CRLF folding included. No caller computes it another way.
+   A node that anchors no files adds no digests, so its link fingerprints the text alone. This
+   holds for an entity of a peer graph that is not a code graph, such as a screen.
 
 The exact byte layout lives in one function in `staleness.py`, beside the file digest. Each
 link has one state:
@@ -658,8 +662,8 @@ link has one state:
 |---|---|---|
 | `confirmed` | The stored fingerprint equals the current one. | no |
 | `suspect` | The fingerprint differs: the code or the requirement text changed since confirmation. | no |
-| `unconfirmed` | No fingerprint: nobody has confirmed this link yet. | no |
-| `unverifiable` | The peer graph or a source file is not in reach, so no current fingerprint exists. | no |
+| `unconfirmed` | No fingerprint: nobody has confirmed this link yet. A link with no fingerprint is `unconfirmed` whether or not its peer graph is in reach. | no |
+| `unverifiable` | The link has a fingerprint, but the peer graph or a source file is not in reach, so no current fingerprint exists to compare. | no |
 | `broken` | A `target` whose peer exists but has no such node, or a malformed `target`. | **yes** |
 
 A requirement's state is the worst state among its links, in the order `broken`, `suspect`,
@@ -714,7 +718,7 @@ as in §12.
 | `kg_requirements_for(node_or_path)` | The requirements that a node, or the nodes anchoring a file, serve, from this graph and its peers |
 | `kg_overlaps(threshold)` | §14.5 |
 | `kg_upsert_requirement(requirements)` | Creates or updates rows. Only the keys supplied change. `links`, when supplied, replaces the list; a link kept unchanged keeps its fingerprint. Returns the similar requirements. |
-| `kg_delete_requirement(ids, dry_run)` | Previews, then deletes rows and their links |
+| `kg_delete_requirement(ids, dry_run)` | Previews, then deletes rows and their links. The preview lists, as `cited_by`, the requirements and known issues whose text cites a deleted id. The delete is refused while any remains, because the citation would become a ticket ref. |
 | `kg_confirm_requirement(id, reason, links)` | §14.4 |
 
 The read tools gain these fields:
@@ -736,6 +740,9 @@ The hooks report and never block on requirements:
   `N requirement links are suspect; kg_requirement shows them`.
 - **The commit-time check** lists the requirements whose linked nodes anchor a staged file.
 - **pre-push** prints the suspect count. The push gate (§0) stays on drifted mapped files only.
+
+The hooks count only links whose node is in this graph (`node_id` links) and never open a peer
+graph. `kg_requirement` and `kg_stats` also report `target` links.
 
 ### 14.9 Authoring JSON
 
@@ -802,10 +809,18 @@ CREATE INDEX known_issue_node ON known_issue(node_id);
 `ON DELETE RESTRICT` blocks deleting a node that carries a known issue. Delete or move the issue
 in the same change.
 
-A known issue whose files changed since its fingerprint reports `recheck`: the change may have
-fixed it. `kg_confirm_known_issue(id, reason)` records that the defect still exists. A fixed
-defect is deleted with `kg_delete_known_issue`. `recheck` is advice and never counts against
-`ok`.
+A known issue reports one of four states:
+
+| state | meaning |
+|---|---|
+| `unchecked` | No fingerprint yet: nobody has confirmed that the defect exists. |
+| `checked` | The stored fingerprint equals the current one. |
+| `recheck` | The node's files changed since the fingerprint: the change may have fixed the defect. |
+| `unverifiable` | The issue has a fingerprint, but its node or one of the node's source files is not in reach. |
+
+`kg_confirm_known_issue(id, reason)` records that the defect still exists. Moving an issue to
+another node clears its fingerprint and `checked_reason`, so it reads `unchecked` there. A fixed
+defect is deleted with `kg_delete_known_issue`. No known-issue state counts against `ok`.
 
 Tools: `kg_node` and `kg_find_by_path` return `known_issues`; `kg_known_issues(node_or_path)`
 lists them; `kg_stats` counts them by state; `kg_upsert_known_issue`, `kg_delete_known_issue`

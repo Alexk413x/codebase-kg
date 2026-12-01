@@ -444,7 +444,8 @@ def _assert_agrees(world: Path, target: str, fingerprint: str | None, expected: 
         (f"{THERE}#absent", None, "broken"),
         ("/abs/code_graph.db#remote", None, "broken"),
         ("code_graph.db#", None, "broken"),
-        (f"{GONE}#remote", None, "unverifiable"),
+        (f"{GONE}#remote", None, "unconfirmed"),
+        (f"{GONE}#remote", STALE, "unverifiable"),
     ],
 )
 def test_target_states_agree_with_requirement_peers(
@@ -467,13 +468,16 @@ def test_a_peer_that_is_not_a_database_is_unverifiable_with_a_warning(world: Pat
     assert any("junk" in w and "not a graph we can read" in w for w in warnings)
 
 
-def test_a_peer_without_an_entity_table_is_unverifiable(world: Path) -> None:
-    entry = _peer_file(world, "empty", "CREATE TABLE other (x);")
-    _assert_agrees(world, f"{entry}#x", None, "unverifiable")
-
-
 @pytest.mark.parametrize(("fingerprint", "expected"), [(None, "unconfirmed"), (STALE, "unverifiable")])
-def test_a_non_code_peer_cannot_be_fingerprinted(
+def test_a_peer_without_an_entity_table_follows_the_stored_fingerprint(
+    world: Path, fingerprint: str | None, expected: str
+) -> None:
+    entry = _peer_file(world, "empty", "CREATE TABLE other (x);")
+    _assert_agrees(world, f"{entry}#x", fingerprint, expected)
+
+
+@pytest.mark.parametrize(("fingerprint", "expected"), [(None, "unconfirmed"), (STALE, "suspect")])
+def test_a_non_code_peer_is_fingerprinted_by_the_requirement_text(
     world: Path, fingerprint: str | None, expected: str
 ) -> None:
     entry = _peer_file(
@@ -515,7 +519,7 @@ def test_a_peer_that_fails_while_looking_up_a_node_warns(world: Path) -> None:
         "CREATE TABLE meta (key TEXT, value TEXT);"
         " INSERT INTO meta VALUES ('node_table', 'missing_table');",
     )
-    _assert_agrees(world, f"{entry}#x", None, "unverifiable")
+    _assert_agrees(world, f"{entry}#x", STALE, "unverifiable")
     graph = CodeGraph(world)
     try:
         warnings = requirement_tools.kg_requirement(graph, "RULE-2")["warnings"]
@@ -836,6 +840,12 @@ def test_search_ranks_matching_requirements(graph: CodeGraph) -> None:
     assert set(hits[0]) == {"id", "title", "status", "score"}
     assert (hits[0]["title"], hits[0]["status"]) == ("Logs are kept", "done")
     assert hits[0]["score"] > 0
+
+
+def test_search_scores_a_term_found_in_most_rows_above_zero(graph: CodeGraph) -> None:
+    hits = requirement_tools.search_requirements(graph, "total")
+    assert len(hits) == 3
+    assert all(0 < x["score"] < 0.001 for x in hits)
 
 
 def test_search_finds_an_id_and_orders_best_first(graph: CodeGraph) -> None:
@@ -1207,11 +1217,6 @@ def test_no_call_changes_a_graph(graph: CodeGraph) -> None:
 def test_old_graphs_give_empty_tool_results(old_graph: CodeGraph) -> None:
     unknown = requirement_tools.kg_requirement(old_graph, "RULE-1")
     assert (unknown["found"], unknown["similar"]) == (False, [])
-    assert requirement_tools.kg_requirements_for(old_graph, "adder") == {
-        "node_ids": ["adder"],
-        "requirements": [],
-        "warnings": [],
-    }
     assert requirement_tools.kg_overlaps(old_graph) == {
         "threshold": 0.4,
         "requirement_pairs": [],
@@ -1224,17 +1229,36 @@ def test_old_graphs_give_empty_tool_results(old_graph: CodeGraph) -> None:
 def test_old_graphs_give_empty_helper_results(
     old_graph: CodeGraph, opens: list[tuple[Path, sqlite3.Connection]]
 ) -> None:
-    assert requirement_tools.node_requirements(old_graph, "adder") == ([], [])
     assert requirement_tools.node_known_issues(old_graph, "adder") == []
     assert requirement_tools.search_requirements(old_graph, "total") == []
     assert requirement_tools.requirement_issues(old_graph) == []
-    assert requirement_tools.node_fields(old_graph, ["adder"]) == (
-        {"adder": {"requirements": [], "known_issues": []}},
+    assert requirement_tools.node_requirements(old_graph, "summer") == ([], [])
+    assert requirement_tools.node_fields(old_graph, ["summer"]) == (
+        {"summer": {"requirements": [], "known_issues": []}},
         [],
     )
+    stats = requirement_tools.requirement_stats(old_graph, changed_node_ids={"summer"})
+    assert stats == {**ZERO_STATS, "nodes_serving": 1, "changed_nodes_serving_none": 1}
+    assert [peer for peer, _ in opens] == [Path(_there(old_graph))] * 3
+
+
+def test_old_graphs_read_the_requirements_of_their_peers(old_graph: CodeGraph) -> None:
+    there = _there(old_graph)
+    served = requirement_tools.kg_requirements_for(old_graph, "adder")
+    assert served["warnings"] == []
+    assert [(r["id"], r["node"], r["graph"]) for r in served["requirements"]] == [
+        ("PEER-1", "adder", there)
+    ]
+    rows, warnings = requirement_tools.node_requirements(old_graph, "adder")
+    assert (warnings, [r["id"] for r in rows]) == ([], ["PEER-1"])
+    fields, _ = requirement_tools.node_fields(old_graph, ["adder", "summer"])
+    assert [r["id"] for r in fields["adder"]["requirements"]] == ["PEER-1"]
+    assert fields["summer"]["requirements"] == []
+    by_path = requirement_tools.kg_requirements_for(old_graph, "add.py")
+    assert [r["id"] for r in by_path["requirements"]] == ["PEER-1"]
     stats = requirement_tools.requirement_stats(old_graph, changed_node_ids={"adder"})
-    assert stats == ZERO_STATS
-    assert opens == []
+    assert (stats["nodes_serving"], stats["changed_nodes_serving_none"]) == (1, 0)
+    assert stats["total"] == 0
 
 
 def test_a_v5_graph_without_rows_gives_zero_stats(tmp_path: Path) -> None:

@@ -17,6 +17,7 @@ These tests are that comment, made executable.
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -618,6 +619,68 @@ def test_both_copies_normalize_a_hand_written_anchor_path(tmp_path: Path) -> Non
 
     assert _package_states(db, tmp_path) == EXPECTED_STATES
     assert _hook_states(db, tmp_path) == EXPECTED_STATES
+
+
+def _commit_everything(repo: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "all")
+
+
+@pytest.mark.parametrize("spelling", ["./pkg//b.py", "pkg/./b.py", "pkg//b.py"])
+def test_the_pre_push_digests_are_keyed_by_the_paths_the_package_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    db = _requirement_graph(tmp_path)
+    _execute(db, f"UPDATE anchor SET path = '{spelling}' WHERE path = 'pkg/b.py'")
+    _commit_everything(tmp_path)
+    monkeypatch.setattr(kg_pre_push, "GIT_CWD", str(tmp_path))
+
+    graph = kg_pre_push.read_graph(db)
+    assert graph is not None
+    digests: dict[str, str] = {}
+    kg_pre_push.repo_staleness(graph, "", ["HEAD"], digests)
+    links = kg_pre_push.read_requirement_links(db)
+    package = CodeGraph(db)
+    try:
+        assert graph.anchored == set(package.anchor_paths())
+    finally:
+        package.close()
+
+    assert "pkg/b.py" in digests
+    readable = {path for path in kg_pre_push.link_paths(links) if (tmp_path / path).is_file()}
+    assert readable <= digests.keys()
+    hook = Counter(
+        (link.requirement_id, link.node_id, state)
+        for link, state in kg_pre_push.link_states(links, digests)
+    )
+    assert hook == EXPECTED_STATES == _package_states(db, tmp_path)
+
+
+def test_the_package_reads_a_hand_written_anchor_path_normalized(tmp_path: Path) -> None:
+    db = _requirement_graph(tmp_path)
+    _execute(db, "UPDATE anchor SET path = './pkg//b.py' WHERE path = 'pkg/b.py'")
+    _execute(db, f"INSERT INTO source (path, sha) VALUES ('./pkg//b.py', '{SHA_A}')")
+    graph = CodeGraph(db)
+    try:
+        paths = graph.anchor_paths()
+        assert "pkg/b.py" in paths
+        assert "./pkg//b.py" not in paths
+        assert graph.sources() == {"pkg/b.py": SHA_A}
+        assert graph.node_ids_for_paths(["pkg/b.py"]) == ["anchored"]
+        assert graph.node_ids_for_paths(["pkg//./b.py"]) == ["anchored"]
+        assert graph.node_ids_for_paths(["other.py"]) == []
+        assert graph.node_ids_for_paths([]) == []
+    finally:
+        graph.close()
 
 
 def test_the_hook_suspect_count_is_the_package_suspect_count(tmp_path: Path) -> None:

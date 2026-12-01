@@ -11,7 +11,7 @@
     {
       "name": "kg_search",
       "title": "Search the code graph",
-      "description": "Full-text search for nodes by concept when you have no node id; the usual\nentry point. Up to 10 ranked results with `path#Symbol` anchors, and the\nmatching `requirements`. CamelCase names match in split form.",
+      "description": "Full-text search for nodes by concept when you have no node id; the usual\nentry point. Up to 10 ranked results with `path#Symbol` anchors, and the\nmatching `requirements`. A higher `score` ranks first. A requirement's `score`\nis its FTS5 bm25 rank, negated and kept to 6 significant figures; it compares\nonly within this graph, and a value near zero on a small graph is still a match.\nCamelCase names match in split form.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -536,7 +536,7 @@
     {
       "name": "kg_delete_node",
       "title": "Delete graph nodes",
-      "description": "Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound\nedges and external links go with it. Edges from other nodes into it block the\ndelete unless `cascade_inbound=true`. Rejected whole if it would break the graph.",
+      "description": "Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound\nedges and external links go with it. Edges from other nodes into it block the\ndelete unless `cascade_inbound=true`. Requirement links from peer graphs do not\nblock the delete; the preview and the result list them, and they turn broken in\nthe peer. Rejected whole if it would break the graph.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -898,7 +898,7 @@
     {
       "name": "kg_delete_requirement",
       "title": "Delete requirements",
-      "description": "Delete requirements and their links; previews unless `dry_run=false`. The\nlinked nodes stay.",
+      "description": "Delete requirements and their links; previews unless `dry_run=false`. The\nlinked nodes stay. The preview lists the requirements and known issues whose text\ncites a deleted id (`cited_by`); the delete is refused until that text changes.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -980,7 +980,7 @@
     {
       "name": "kg_upsert_known_issue",
       "title": "Create or update known issues",
-      "description": "Record a defect the code has today on the node where it lives. Atomic. Only\nsupplied keys change; `null` clears `workaround` and `url`. Confirms nothing\n(`kg_confirm_known_issue`). Returns each row changed, before and after.",
+      "description": "Record a defect the code has today on the node where it lives. Atomic. Only\nsupplied keys change; `null` clears `workaround` and `url`. Moving an issue to\nanother node clears its confirmation. Confirms nothing (`kg_confirm_known_issue`).\nReturns each row changed, before and after.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

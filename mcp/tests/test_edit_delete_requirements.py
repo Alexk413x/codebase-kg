@@ -50,6 +50,7 @@ def _build(
     requirements: list[Requirement] | None = None,
     known_issues: list[KnownIssue] | None = None,
     version: int | None = None,
+    peers: str | None = None,
 ) -> Path:
     src = tmp_path / "src"
     src.mkdir()
@@ -59,7 +60,8 @@ def _build(
     writer.build(
         db,
         Meta(codebase="test", root="src", generated="2026-08-05",
-             covers=["**/*.kt"], exempt=["**/*.kt"]),
+             covers=["**/*.kt"], exempt=["**/*.kt"],
+             extra={} if peers is None else {"peers": peers}),
         [
             Node(id="caller", kind="Service", description="Calls the linked thing.",
                  anchors=[Anchor("Caller.kt", "Caller")], edges=["linked"]),
@@ -449,3 +451,67 @@ def test_the_preview_closes_its_connection(
     [conn] = seen
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
+
+
+def _peer_with_links(tmp_path: Path, *node_ids: str) -> tuple[Path, Path]:
+    here = tmp_path / "here"
+    here.mkdir()
+    db = _build(here, peers="../../there/knowledge/code_graph.db")
+    there = tmp_path / "there" / "knowledge" / "code_graph.db"
+    links = [
+        RequirementLink(kind="implemented-by", target=f"../../here/knowledge/code_graph.db#{n}")
+        for n in node_ids
+    ]
+    writer.build(
+        there,
+        Meta(codebase="there", generated="2026-08-05"),
+        [Node(id="remote", kind="Entity", description="Lives in the peer.")],
+        requirements=[_requirement("PEER-1", links)],
+    )
+    return db, there
+
+
+def test_the_preview_lists_peer_links_that_name_the_node_without_blocking(
+    tmp_path: Path,
+) -> None:
+    db, there = _peer_with_links(tmp_path, "free", "other")
+
+    preview = edits.delete_node(db, ["free"])
+
+    assert preview["would_delete"]["peer_requirement_links"] == [
+        {
+            "peer": str(there.resolve()),
+            "requirement_id": "PEER-1",
+            "node": "free",
+            "kind": "implemented-by",
+            "target": "../../here/knowledge/code_graph.db#free",
+        }
+    ]
+    assert preview["would_delete"]["requirement_links"] == []
+    assert any("peer graph" in n and "turn broken" in n for n in preview["notes"])
+
+
+def test_the_result_names_the_peer_links_the_delete_breaks(tmp_path: Path) -> None:
+    db, there = _peer_with_links(tmp_path, "free", "other")
+    peer_bytes = there.read_bytes()
+
+    out = edits.delete_node(db, ["free"], dry_run=False)
+
+    assert out["written"] is True
+    assert _node_ids(db) == ["caller", "linked", "other"]
+    assert [(r["requirement_id"], r["node"]) for r in out["peer_requirement_links"]] == [
+        ("PEER-1", "free")
+    ]
+    assert any("peer graph" in n for n in out["notes"])
+    assert there.read_bytes() == peer_bytes
+
+
+def test_a_delete_without_peer_links_reports_none(tmp_path: Path) -> None:
+    db, _ = _peer_with_links(tmp_path, "other")
+
+    preview = edits.delete_node(db, ["free"])
+    out = edits.delete_node(db, ["free"], dry_run=False)
+
+    assert preview["would_delete"]["peer_requirement_links"] == []
+    assert out["peer_requirement_links"] == []
+    assert not any("peer graph" in n for n in preview["notes"] + out["notes"])

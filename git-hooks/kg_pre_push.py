@@ -449,6 +449,12 @@ def link_state(stored: str | None, current: str | None) -> str:
 # --- end verbatim copy --------------------------------------------------------
 
 
+def anchor_key(path: str) -> str:
+    """An anchor path as the package keys it (`models.posix_path`), so digests line up."""
+    out = path.replace("\\", "/")
+    return posixpath.normpath(out) if out else out
+
+
 class RequirementLink(NamedTuple):
     """One `node_id` row of `requirement_link`, with what its fingerprint covers.
 
@@ -489,8 +495,7 @@ def read_requirement_links(db: Path) -> list[RequirementLink]:
             "SELECT node_id, path FROM anchor"
             " WHERE node_id IN (SELECT node_id FROM requirement_link)"
         ):
-            # The package fingerprints the normalized path, so the hook must too.
-            anchors.setdefault(node_id, set()).add(posixpath.normpath(path.replace("\\", "/")))
+            anchors.setdefault(node_id, set()).add(anchor_key(path))
     except sqlite3.Error:
         return []
     finally:
@@ -605,11 +610,11 @@ def read_graph(db: Path) -> Graph | None:
         # query for those would read the same table twice.
         nodes_by_path: dict[str, list[str]] = {}
         for node_id, raw in conn.execute("SELECT node_id, path FROM anchor"):
-            nodes_by_path.setdefault(raw.replace("\\", "/"), []).append(node_id)
+            nodes_by_path.setdefault(anchor_key(raw), []).append(node_id)
         paths = set(nodes_by_path)
         try:
             baselines = {
-                r[0].replace("\\", "/"): r[1] for r in conn.execute("SELECT path, sha FROM source")
+                anchor_key(r[0]): r[1] for r in conn.execute("SELECT path, sha FROM source")
             }
         except sqlite3.DatabaseError:
             # Schema predates the table. The other two checks still work, so

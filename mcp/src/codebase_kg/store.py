@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import cli, links
 from .links import ExternalLink
-from .models import Anchor, Meta, Node, Reference, slashes
+from .models import Anchor, Meta, Node, Reference, posix_path, slashes
 from .schema import (
     MIN_READABLE_VERSION,
     READ_PRAGMAS,
@@ -500,8 +500,12 @@ class CodeGraph:
         ).fetchall()
         return {r["v"]: int(r["n"]) for r in rows}
 
+    def _stored_anchor_paths(self) -> list[str]:
+        return [r["path"] for r in self._q("SELECT DISTINCT path FROM anchor")]
+
     def anchor_paths(self) -> list[str]:
-        return [r["path"] for r in self._q("SELECT DISTINCT path FROM anchor ORDER BY path")]
+        """Each distinct anchored path, normalized as `Anchor.path` is, and sorted."""
+        return sorted({posix_path(path) for path in self._stored_anchor_paths()})
 
     def sources(self) -> dict[str, str]:
         """`path -> sha` for every anchored file that has a recorded baseline.
@@ -510,7 +514,10 @@ class CodeGraph:
         the working tree against. Empty for a graph built with no source tree in
         reach — which reads as "no baseline", never as "nothing changed".
         """
-        return {r["path"]: r["sha"] for r in self._q("SELECT path, sha FROM source ORDER BY path")}
+        return {
+            posix_path(r["path"]): r["sha"]
+            for r in self._q("SELECT path, sha FROM source ORDER BY path")
+        }
 
     def node_ids_for_paths(self, paths: list[str]) -> list[str]:
         """Every node anchored on any of `paths`, sorted.
@@ -521,10 +528,12 @@ class CodeGraph:
         whole graph's worth of paths is one bounded set of queries rather than
         one per file.
         """
-        if not paths:
+        wanted = {posix_path(path) for path in paths}
+        stored = [p for p in self._stored_anchor_paths() if posix_path(p) in wanted]
+        if not stored:
             return []
         rows = self._in_chunks(
-            "SELECT DISTINCT node_id FROM anchor WHERE path IN ({marks})", list(paths)
+            "SELECT DISTINCT node_id FROM anchor WHERE path IN ({marks})", stored
         )
         return sorted({r["node_id"] for r in rows})
 

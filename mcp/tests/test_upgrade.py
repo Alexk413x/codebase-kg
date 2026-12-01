@@ -480,6 +480,22 @@ def test_a_newer_graph_is_refused(tmp_path: Path, capsys) -> None:
     assert db.read_bytes() == before
 
 
+def test_a_newer_graph_is_refused_before_any_row_is_read(tmp_path: Path, capsys) -> None:
+    db = _v5_graph(tmp_path)
+    _sql(db, f"UPDATE meta SET value = '{SCHEMA_VERSION + 1}' WHERE key = 'schema_version'")
+    _sql(db, "DROP TABLE anchor")
+    before = db.read_bytes()
+
+    with pytest.raises(upgrade.UpgradeError, match=r"newer than the v5 .*update the plugin"):
+        upgrade.read_graph(db)
+    assert upgrade.main([str(db)]) == 1
+
+    err = capsys.readouterr().err
+    assert "newer than the v5" in err
+    assert "cannot read" not in err
+    assert db.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "error", [OSError("disk full"), sqlite3.IntegrityError("constraint"), RuntimeError("boom")]
 )

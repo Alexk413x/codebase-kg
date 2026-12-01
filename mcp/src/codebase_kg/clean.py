@@ -85,7 +85,7 @@ def problems(text: str, *, known_ids: Collection[str] = ()) -> list[str]:
 
     Empty list == the description is acceptable. Reported verbatim by migration
     and `kg_validate`. A ticket-shaped match inside a whole token equal to one of
-    `known_ids`, trailing `.` and `-` ignored, is a cross-reference
+    `known_ids`, leading and trailing `.` and `-` ignored, is a cross-reference
     (SCHEMA.md §14.2) and is not reported.
     """
     return _length_problems(text) + _content_problems(text, known_ids)
@@ -112,12 +112,12 @@ def _content_problems(text: str, known_ids: Collection[str]) -> list[str]:
 def _ticket_refs(text: str, known_ids: Collection[str]) -> set[str]:
     known = set(known_ids)
     # Only a whole token exempts a match: the `REQ-1` inside `APP-REQ-1` or
-    # `REQ-1.2` belongs to a different id. The strip drops the period or dash that
-    # punctuation leaves on the end of a token.
+    # `REQ-1.2` belongs to a different id. The strip drops the periods and dashes that
+    # punctuation leaves on either end of a token.
     cross_refs = [
         token.span()
         for token in _ROW_ID.finditer(text)
-        if token.group() in known or token.group().rstrip(".-") in known
+        if token.group() in known or token.group().strip(".-") in known
     ]
     return {
         ticket.group()

@@ -111,6 +111,16 @@ def test_problems_exempts_a_whole_token_equal_to_a_known_id(text: str) -> None:
     assert clean.problems(text, known_ids=["REQ-1"]) == []
 
 
+@pytest.mark.parametrize("token", [".REQ-1", "-REQ-1", "...REQ-1", ".REQ-1.", "--REQ-1-"])
+def test_problems_exempts_a_known_id_with_leading_punctuation(token: str) -> None:
+    assert clean.problems(f"Follows {token}", known_ids=["REQ-1"]) == []
+
+
+@pytest.mark.parametrize("token", [".REQ-2", "REQ-1/2", "x.REQ-1"])
+def test_problems_refuses_leading_punctuation_on_an_unknown_id(token: str) -> None:
+    _only(clean.problems(f"Follows {token}", known_ids=["REQ-1"]), "ticket refs")
+
+
 def test_problems_reports_a_match_that_also_occurs_as_a_known_token() -> None:
     _only(clean.problems("REQ-1 extends REQ-1.2.", known_ids=["REQ-1"]), "REQ-1")
 

@@ -1,7 +1,7 @@
 """Read-only requirement and known-issue queries (SCHEMA.md §14, §15). Stdlib only.
 
-Every function returns empty lists or zero counts for a v3 or v4 graph. A caller that
-already resolved the source base passes it as `source_base`, where None means no source tree.
+A v3 or v4 graph holds no requirements of its own, but the peer links that name its nodes
+still count (§14.6). A caller that already resolved the source base passes it as `source_base`, where None means no source tree.
 """
 
 from __future__ import annotations
@@ -144,7 +144,7 @@ class _Session:
 
     def served(self, node_ids: Collection[str]) -> list[dict[str, str]]:
         """The requirement links, local and from peers, that name one of `node_ids`."""
-        if not node_ids or not self.has_requirements:
+        if not node_ids:
             return []
         wanted = set(node_ids)
         nodes = self.nodes(wanted)
@@ -424,12 +424,13 @@ def search_requirements(graph: CodeGraph, query: str, limit: int = 10) -> list[d
             ).fetchall()
         except sqlite3.OperationalError:
             return []
+    # FTS5 bm25 is near 1e-6 for a term found in most rows, so decimal places would give 0.
     return [
         {
             "id": row["id"],
             "title": row["title"],
             "status": row["status"],
-            "score": round(-float(row["rank"]), 4),
+            "score": float(f"{-float(row['rank']):.6g}"),
         }
         for row in rows
     ]
@@ -450,19 +451,18 @@ def requirement_stats(
     serving: set[str] = set()
     unserved_changes = 0
     with _session(graph, repo_root, source_base) as session:
-        if session.has_requirements:
-            for requirement in session.requirements:
-                by_status[requirement.status] += 1
-                by_origin[requirement.origin] += 1
-                serving.update(x.node_id for x in requirement.links if x.node_id is not None)
-            for _, _, state in session.link_states():
-                by_link_state[state] += 1
-            ids = session.conn.execute(f"SELECT id FROM {schema.NODE_TABLE}")
-            every_id = {row["id"] for row in ids}
-            named = session.peers.requirement_links(every_id)
-            serving.update(node_id for node_id, links in named.items() if links)
-            serving &= every_id
-            unserved_changes = len(set(changed_node_ids) - serving)
+        for requirement in session.requirements:
+            by_status[requirement.status] += 1
+            by_origin[requirement.origin] += 1
+            serving.update(x.node_id for x in requirement.links if x.node_id is not None)
+        for _, _, state in session.link_states():
+            by_link_state[state] += 1
+        ids = session.conn.execute(f"SELECT id FROM {schema.NODE_TABLE}")
+        every_id = {row["id"] for row in ids}
+        named = session.peers.requirement_links(every_id)
+        serving.update(node_id for node_id, links in named.items() if links)
+        serving &= every_id
+        unserved_changes = len(set(changed_node_ids) - serving)
         for issue in session.known_issues:
             by_issue_state[session.issue_state(issue)] += 1
         return {

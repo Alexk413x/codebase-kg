@@ -18,7 +18,7 @@ from codebase_kg import (
     writer,
 )
 from codebase_kg.edit_core import EditError
-from codebase_kg.models import Anchor, Meta, Node, Requirement, RequirementLink
+from codebase_kg.models import Anchor, KnownIssue, Meta, Node, Requirement, RequirementLink
 
 STORED = "a" * 64
 REQUIREMENT_TABLES = {"requirement", "requirement_link", "requirement_fts", "known_issue"}
@@ -69,7 +69,11 @@ def _remote(target: str, fingerprint: str | None = None) -> RequirementLink:
 
 
 def _build(
-    tmp_path: Path, requirements: Sequence[Requirement] = (), *, version: int = 5
+    tmp_path: Path,
+    requirements: Sequence[Requirement] = (),
+    *,
+    version: int = 5,
+    known_issues: Sequence[KnownIssue] = (),
 ) -> Path:
     src = tmp_path / "src"
     src.mkdir()
@@ -88,6 +92,7 @@ def _build(
         _nodes(("a", "A.py"), ("b", "B.py")),
         source_root=src,
         requirements=requirements,
+        known_issues=known_issues,
         version=version,
     )
     return db
@@ -313,7 +318,16 @@ def test_supplied_links_replace_the_list(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "spelling", ["peer.db#p", "knowledge/peer.db#p", "knowledge\\peer.db#p", "  peer.db#p "]
+    "spelling",
+    [
+        "peer.db#p",
+        "knowledge/peer.db#p",
+        "knowledge\\peer.db#p",
+        "  peer.db#p ",
+        "./peer.db#p",
+        ".//peer.db#p",
+        "./knowledge/peer.db#p",
+    ],
 )
 def test_a_link_kept_unchanged_keeps_its_fingerprint(tmp_path: Path, spelling: str) -> None:
     db = _build(
@@ -451,6 +465,15 @@ def test_a_new_requirement_missing_a_required_field_is_refused(
                 "links": [
                     {"kind": "tested-by", "target": "peer.db#p"},
                     {"kind": "tested-by", "target": "knowledge/peer.db#p"},
+                ]
+            },
+            "listed twice",
+        ),
+        (
+            {
+                "links": [
+                    {"kind": "tested-by", "target": "peer.db#p"},
+                    {"kind": "tested-by", "target": "./peer.db#p"},
                 ]
             },
             "listed twice",
@@ -708,6 +731,75 @@ def test_a_delete_removes_each_row_its_links_and_its_search_row(tmp_path: Path) 
     assert links["RULE-1 implemented-by a"][1]["node_id"] == ("a", None)
 
 
+def test_a_delete_preview_lists_the_texts_that_cite_the_ids(tmp_path: Path) -> None:
+    db = _build(
+        tmp_path,
+        [
+            _requirement("RULE-1"),
+            _requirement("RULE-2", why="RULE-1 depends on it."),
+            _requirement("RULE-3"),
+        ],
+        known_issues=[
+            KnownIssue(id="KI-1", node_id="a", symptom="Breaks when RULE-1 holds."),
+            KnownIssue(id="KI-2", node_id="a", symptom="Breaks."),
+        ],
+    )
+    before = db.read_bytes()
+
+    result = _delete(db, "RULE-1", "RULE-3", dry_run=True)
+
+    assert result["cited_by"] == [
+        {"kind": "requirement", "id": "RULE-2", "cites": ["RULE-1"]},
+        {"kind": "known_issue", "id": "KI-1", "cites": ["RULE-1"]},
+    ]
+    assert "refused" in result["next"]
+    _assert_untouched(db, before)
+
+
+def test_a_delete_preview_with_no_citation_lists_none(tmp_path: Path) -> None:
+    db = _build(tmp_path, [_requirement("RULE-1"), _requirement("RULE-2")])
+
+    result = _delete(db, "RULE-1", dry_run=True)
+
+    assert result["cited_by"] == []
+    assert "dry_run=false" in result["next"]
+
+
+def test_deleting_a_cited_requirement_is_refused_and_says_why(tmp_path: Path) -> None:
+    db = _build(
+        tmp_path,
+        [_requirement("RULE-1"), _requirement("RULE-2", why="RULE-1 depends on it.")],
+        known_issues=[KnownIssue(id="KI-1", node_id="a", symptom="Breaks when RULE-1 holds.")],
+    )
+    before = db.read_bytes()
+
+    with pytest.raises(EditError) as caught:
+        _delete(db, "RULE-1")
+
+    message = str(caught.value)
+    assert "would leave their citations as ticket refs" in message
+    assert "requirement 'RULE-2' cites RULE-1" in message
+    assert "known issue 'KI-1' cites RULE-1" in message
+    assert "Change the citing text first" in message
+    _assert_untouched(db, before)
+
+
+def test_a_cited_requirement_deletes_once_its_citers_change_or_go(tmp_path: Path) -> None:
+    db = _build(
+        tmp_path,
+        [
+            _requirement("RULE-1"),
+            _requirement("RULE-2", why="RULE-1 depends on it."),
+            _requirement("RULE-3", why="RULE-2 depends on it."),
+        ],
+    )
+
+    _upsert(db, {"id": "RULE-3", "why": "The total depends on it."})
+    _delete(db, "RULE-1", "RULE-2")
+
+    assert _query(db, "SELECT id FROM requirement") == [("RULE-3",)]
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("version", [4, 5])
 def test_deleting_a_requirement_that_is_not_there_is_refused(
@@ -802,7 +894,7 @@ def test_deleting_a_requirement_another_one_cites_is_refused(tmp_path: Path) -> 
     )
     before = db.read_bytes()
 
-    with pytest.raises(EditError, match="RULE-2.*ticket refs.*RULE-1"):
+    with pytest.raises(EditError, match="ticket refs: requirement .RULE-2. cites RULE-1"):
         _delete(db, "RULE-1")
 
     _assert_untouched(db, before)
@@ -884,7 +976,8 @@ def test_the_first_confirmation_reports_only_the_rows_it_moves(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    "name", ["peer.db#p", "knowledge/peer.db#p", "knowledge\\peer.db#p", " peer.db#p "]
+    "name",
+    ["peer.db#p", "knowledge/peer.db#p", "knowledge\\peer.db#p", " peer.db#p ", "./peer.db#p"],
 )
 def test_confirm_changes_only_the_named_links(tmp_path: Path, name: str) -> None:
     db = _build(tmp_path, [_requirement("RULE-1", _local("a"), _remote("peer.db#p"))])
@@ -998,6 +1091,32 @@ def test_confirm_reports_a_link_it_cannot_fingerprint_and_keeps_it(
     assert _link(db, "a").fingerprint is not None
 
 
+def test_confirm_stores_the_text_fingerprint_for_a_link_into_a_non_code_graph(
+    tmp_path: Path,
+) -> None:
+    db = _build(tmp_path, [_requirement("RULE-1", _remote("screens.db#home"))])
+    peer = sqlite3.connect(str(db.parent / "screens.db"))
+    try:
+        peer.executescript(
+            "CREATE TABLE meta (key TEXT, value TEXT);"
+            "INSERT INTO meta VALUES ('node_table', 'screen');"
+            "CREATE TABLE screen (id TEXT PRIMARY KEY); INSERT INTO screen VALUES ('home');"
+        )
+        peer.commit()
+    finally:
+        peer.close()
+
+    result = edit_requirements.confirm_requirement(db, "RULE-1", "read the screen")
+
+    assert result["written"] is True
+    assert [(x["state_before"], x["state_after"]) for x in result["links"]] == [
+        ("unconfirmed", "confirmed")
+    ]
+    requirement = _requirement("RULE-1")
+    expected = staleness.fingerprint(requirement.requirement, requirement.acceptance, {})
+    assert _link(db, "screens.db#home").fingerprint == expected
+
+
 def test_confirm_keeps_a_link_whose_source_file_is_missing(tmp_path: Path) -> None:
     db = _build(tmp_path, [_requirement("RULE-1", _local("a", STORED), _local("b"))])
     (tmp_path / "src" / "A.py").unlink()
@@ -1019,7 +1138,7 @@ def test_confirm_is_refused_when_no_named_link_can_be_fingerprinted(
         (tmp_path / "src" / name).unlink()
     before = db.read_bytes()
 
-    with pytest.raises(EditError, match=r"a \(unconfirmed\), absent.db#p \(unverifiable\)"):
+    with pytest.raises(EditError, match=r"a \(unconfirmed\), absent.db#p \(unconfirmed\)"):
         edit_requirements.confirm_requirement(db, "RULE-1", "read", links=["a", "absent.db#p"])
 
     _assert_untouched(db, before)

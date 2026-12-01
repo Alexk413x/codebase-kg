@@ -53,7 +53,12 @@ def _peer_entries(
     graph_path: str | Path,
     external_links: Iterable[ExternalLink],
 ) -> tuple[list[Path], list[str]]:
-    """The peer graph paths, and the `meta.peers` entries refused as absolute."""
+    """The peer graph paths as the filesystem reads them, and the entries refused as absolute.
+
+    The paths are unresolved, because `resolve` folds a `..` that follows a missing
+    directory and so turns an absent peer into a hit. They are unique by resolved
+    path and sorted by it.
+    """
     db_files: list[str] = []
     absolute: set[str] = set()
     if meta is not None and PEERS_KEY in meta.extra:
@@ -73,8 +78,12 @@ def _peer_entries(
             with suppress(LinkError):
                 db_files.append(split_target(link.target)[0])
     graph = Path(graph_path)
-    found = {_canonical(graph.parent / db_file) for db_file in db_files}
-    return sorted(found - {_canonical(graph)}), sorted(absolute)
+    found: dict[Path, Path] = {}
+    for db_file in sorted(set(db_files)):
+        path = graph.parent / db_file
+        found.setdefault(_canonical(path), path)
+    own = _canonical(graph)
+    return [found[key] for key in sorted(found) if key != own], sorted(absolute)
 
 
 def peer_paths(
@@ -85,7 +94,7 @@ def peer_paths(
     `meta.peers` names them when the key is present, and the `external_links`
     targets otherwise. A peer that is absent from disk stays in the list.
     """
-    return _peer_entries(meta, graph_path, external_links)[0]
+    return [_canonical(path) for path in _peer_entries(meta, graph_path, external_links)[0]]
 
 
 @dataclass(frozen=True)
@@ -214,7 +223,7 @@ class PeerSet(AbstractContextManager["PeerSet"]):
     @property
     def paths(self) -> list[Path]:
         """The list `peer_paths` returns."""
-        return list(self._paths)
+        return [_canonical(path) for path in self._paths]
 
     @property
     def warnings(self) -> list[str]:
@@ -256,12 +265,16 @@ class PeerSet(AbstractContextManager["PeerSet"]):
         """Follow a requirement link's `target` and fingerprint the node it names.
 
         `(OK, None)` means the node exists but its source cannot be fingerprinted
-        from here. The target may name a peer outside `paths`.
+        from here. A node with no source files, such as an entity of a graph that is
+        not a code graph, gets the fingerprint of the requirement text alone. The
+        target may name a peer outside `paths`.
         """
         outcome, peer, node_id = self._lookup(target)
-        # Only a code graph's `anchor` rows belong to the entity the target names.
-        if peer is None or peer.table != schema.NODE_TABLE:
+        if peer is None:
             return outcome, None
+        # Only a code graph's `anchor` rows belong to the entity the target names.
+        if peer.table != schema.NODE_TABLE:
+            return outcome, self._text_fingerprint(requirement)
         return outcome, self._fingerprint(peer, requirement, node_id)
 
     def target_state(
@@ -271,8 +284,6 @@ class PeerSet(AbstractContextManager["PeerSet"]):
         outcome, current = self.target_fingerprint(requirement, link.target or "")
         if outcome in (Resolution.MALFORMED, Resolution.DANGLING):
             return "broken"
-        if outcome is not Resolution.OK:
-            return "unverifiable"
         return staleness.link_state(link.fingerprint, current)
 
     def target_description(self, target: str) -> str | None:
@@ -324,21 +335,29 @@ class PeerSet(AbstractContextManager["PeerSet"]):
             return Resolution.DANGLING, None, node_id
         return Resolution.OK, peer, node_id
 
+    @staticmethod
+    def _text_fingerprint(requirement: models.Requirement) -> str:
+        return staleness.fingerprint(requirement.requirement, requirement.acceptance, {})
+
     def _fingerprint(
         self, peer: _Peer, requirement: models.Requirement, node_id: str
     ) -> str | None:
-        base = peer.source_base
-        if base is None:
-            return None
         try:
             anchors = peer.conn.execute(
                 "SELECT path, symbol FROM anchor WHERE node_id = ? ORDER BY ord", (node_id,)
             ).fetchall()
+            if not all(isinstance(path, str) for path, _ in anchors):
+                return None
             node = models.Node(
                 id=node_id,
                 anchors=[models.Anchor(path=path, symbol=symbol) for path, symbol in anchors],
             )
             paths = sorted({anchor.path for anchor in node.anchors})
+            if not paths:
+                return self._text_fingerprint(requirement)
+            base = peer.source_base
+            if base is None:
+                return None
             read = {path: self._digest(base, path) for path in paths}
             digests = {path: sha for path, sha in read.items() if sha is not None}
             if len(digests) < len(read):

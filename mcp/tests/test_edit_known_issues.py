@@ -317,16 +317,30 @@ def test_upsert_keeps_the_stored_fingerprint(db: Path, source: Path) -> None:
     assert row["checked_reason"] == EVIDENCE
 
 
-def test_an_issue_moved_to_another_node_reads_as_recheck(db: Path, source: Path) -> None:
+def test_an_issue_moved_to_another_node_reads_as_unchecked(db: Path, source: Path) -> None:
     _add(db)
     confirm_known_issue(db, "KI-1", EVIDENCE)
 
-    _upsert(db, {"id": "KI-1", "node": "b"})
+    result = _upsert(db, {"id": "KI-1", "node": "b"})
+
+    [row] = _rows(db)
+    assert (row["node_id"], row["fingerprint"], row["checked_reason"]) == ("b", None, "")
+    assert _fields(result)["fingerprint"] == (_expected_fingerprint(source), None)
+    issue = KnownIssue(**row)
+    assert staleness.known_issue_state(issue, _node("b", "B.kt", "B"), source) == "unchecked"
+
+
+def test_an_issue_upserted_with_its_own_node_keeps_its_confirmation(
+    db: Path, source: Path
+) -> None:
+    _add(db)
+    confirm_known_issue(db, "KI-1", EVIDENCE)
+
+    _upsert(db, {"id": "KI-1", "node": "a", "workaround": "Save twice."})
 
     [row] = _rows(db)
     assert row["fingerprint"] == _expected_fingerprint(source)
-    issue = KnownIssue(**row)
-    assert staleness.known_issue_state(issue, _node("b", "B.kt", "B"), source) == "recheck"
+    assert row["checked_reason"] == EVIDENCE
 
 
 @pytest.mark.parametrize("version", [3, 4])

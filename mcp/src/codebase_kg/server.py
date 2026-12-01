@@ -150,7 +150,10 @@ def kg_search(
 ) -> dict[str, Any]:
     """Full-text search for nodes by concept when you have no node id; the usual
     entry point. Up to 10 ranked results with `path#Symbol` anchors, and the
-    matching `requirements`. CamelCase names match in split form."""
+    matching `requirements`. A higher `score` ranks first. A requirement's `score`
+    is its FTS5 bm25 rank, negated and kept to 6 significant figures; it compares
+    only within this graph, and a value near zero on a small graph is still a match.
+    CamelCase names match in split form."""
     return _read("kg_search", {"query": query, "kind": kind})
 
 
@@ -371,7 +374,9 @@ def kg_delete_node(
 ) -> dict[str, Any] | ToolResult:
     """Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound
     edges and external links go with it. Edges from other nodes into it block the
-    delete unless `cascade_inbound=true`. Rejected whole if it would break the graph."""
+    delete unless `cascade_inbound=true`. Requirement links from peer graphs do not
+    block the delete; the preview and the result list them, and they turn broken in
+    the peer. Rejected whole if it would break the graph."""
     return _write(_edits.delete_node, ids, dry_run=dry_run, cascade_inbound=cascade_inbound)
 
 
@@ -518,7 +523,8 @@ def kg_delete_requirement(
     ] = True,
 ) -> dict[str, Any] | ToolResult:
     """Delete requirements and their links; previews unless `dry_run=false`. The
-    linked nodes stay."""
+    linked nodes stay. The preview lists the requirements and known issues whose text
+    cites a deleted id (`cited_by`); the delete is refused until that text changes."""
     return _write(_edits.delete_requirement, ids, dry_run=dry_run)
 
 
@@ -542,8 +548,9 @@ def kg_upsert_known_issue(
     known_issues: Annotated[list[KnownIssueSpec], Field(description="One object per issue.")],
 ) -> dict[str, Any] | ToolResult:
     """Record a defect the code has today on the node where it lives. Atomic. Only
-    supplied keys change; `null` clears `workaround` and `url`. Confirms nothing
-    (`kg_confirm_known_issue`). Returns each row changed, before and after."""
+    supplied keys change; `null` clears `workaround` and `url`. Moving an issue to
+    another node clears its confirmation. Confirms nothing (`kg_confirm_known_issue`).
+    Returns each row changed, before and after."""
     return _write(_edits.upsert_known_issue, known_issues)
 
 

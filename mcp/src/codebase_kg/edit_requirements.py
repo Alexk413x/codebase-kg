@@ -272,12 +272,51 @@ def _delete_ids(raw: object) -> list[str]:
     return sorted(ids)
 
 
-def _read_committed(path: Path, ids: list[str]) -> list[Requirement]:
+def _citations(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, Any]]:
+    """The requirements and known issues outside `ids` whose text cites one of `ids`.
+
+    A text cites an id when it passes the text contract only while that id exists
+    (SCHEMA.md §14.2), so deleting the id leaves a ticket ref behind.
+    """
+    gone = set(ids)
+    requirements = export.read_requirements(conn)
+    known = {r.id for r in requirements}
+    texts = [
+        ("requirement", r.id, lambda k, r=r: clean.requirement_problems(r, k))
+        for r in requirements
+        if r.id not in gone
+    ] + [
+        ("known_issue", i.id, lambda k, i=i: clean.known_issue_problems(i, k))
+        for i in export.read_known_issues(conn)
+    ]
+    found = []
+    for kind, row_id, problems in texts:
+        now = problems(known)
+        cited = [i for i in ids if problems(known - {i}) != now]
+        if cited:
+            found.append({"kind": kind, "id": row_id, "cites": cited})
+    return found
+
+
+def _citation_refusal(citations: list[dict[str, Any]]) -> str:
+    named = "; ".join(
+        f"{c['kind'].replace('_', ' ')} '{c['id']}' cites {', '.join(c['cites'])}"
+        for c in citations
+    )
+    return (
+        f"deleting these ids would leave their citations as ticket refs: {named}. "
+        "Change the citing text first, then delete. Nothing was written."
+    )
+
+
+def _read_committed(
+    path: Path, ids: list[str]
+) -> tuple[list[Requirement], list[dict[str, Any]]]:
     try:
         CodeGraph(path).close()  # refuses a file that is not a graph this server speaks
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            return _existing(conn, ids)
+            return _existing(conn, ids), _citations(conn, ids)
     except (StoreError, sqlite3.Error) as exc:
         raise EditError(f"cannot preview the delete: {exc}") from exc
 
@@ -285,9 +324,14 @@ def _read_committed(path: Path, ids: list[str]) -> list[Requirement]:
 def delete_requirement(
     path: str | Path, ids: Iterable[str], *, dry_run: bool = True
 ) -> dict[str, Any]:
-    """Delete requirements and their links, after showing them unless `dry_run` is false."""
+    """Delete requirements and their links, after showing them unless `dry_run` is false.
+
+    Refused while a remaining requirement or known issue cites a deleted id in its
+    text, because the citation would turn into a ticket ref.
+    """
     wanted = _delete_ids(ids)
     if dry_run:
+        doomed, citations = _read_committed(Path(path), wanted)
         return {
             "ok": True,
             "written": False,
@@ -295,14 +339,23 @@ def delete_requirement(
             "path": Path(path).as_posix(),
             "would_delete": [
                 {"requirement": _columns(r), "links": [asdict(link) for link in r.links]}
-                for r in _read_committed(Path(path), wanted)
+                for r in doomed
             ],
-            "next": "call again with dry_run=false to apply",
+            "cited_by": citations,
+            "next": (
+                "call again with dry_run=false to apply"
+                if not citations
+                else "change the citing text first; the delete is refused while it cites these ids"
+            ),
         }
 
     def mutate(conn: sqlite3.Connection) -> list[Change]:
         changes = edit_nodes.ensure_requirement_tables(conn)
-        for requirement in _existing(conn, wanted):
+        doomed = _existing(conn, wanted)
+        citations = _citations(conn, wanted)
+        if citations:
+            raise EditError(_citation_refusal(citations))
+        for requirement in doomed:
             changes += _store(conn, requirement, None)
         return changes
 

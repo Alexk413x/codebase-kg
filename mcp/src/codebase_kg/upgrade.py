@@ -77,9 +77,15 @@ def read_graph(path: Path) -> GraphContents:
             rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM meta")}
         except sqlite3.DatabaseError as exc:
             raise UpgradeError(f"{path} is not a code graph database ({exc})") from exc
+        version = int(rows.get("schema_version", 0) or 0)
+        if version > SCHEMA_VERSION:
+            raise UpgradeError(
+                f"{path} is schema v{version}, newer than the v{SCHEMA_VERSION} "
+                "this version writes; update the plugin. Nothing was written."
+            )
         _refuse_orphan_links(conn)
         return GraphContents(
-            version=int(rows.get("schema_version", 0) or 0),
+            version=version,
             meta=Meta.from_rows(rows),
             nodes=_read_nodes(conn),
             sources=_read_sources(conn),
@@ -200,13 +206,6 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"[codebase-kg] {exc}\n")
         return 1
     version, meta, nodes = graph.version, graph.meta, graph.nodes
-
-    if version > SCHEMA_VERSION:
-        sys.stderr.write(
-            f"[codebase-kg] {target} is schema v{version}, newer than the v{SCHEMA_VERSION} "
-            "this version writes; update the plugin. Nothing was written.\n"
-        )
-        return 1
 
     if version == SCHEMA_VERSION and not (args.covers or args.exempt or args.force):
         print(f"[codebase-kg] {target} is already schema v{version}; nothing to do.")

@@ -65,6 +65,9 @@ def _merged(
         row["node"] = row.pop("node_id")
     row.update(patch)
     row["id"] = issue_id
+    if current is not None and row["node"] != current.node_id:
+        row["fingerprint"] = None
+        row["checked_reason"] = ""
     try:
         [issue] = codec.decode({"nodes": [], "known_issues": [row]}).known_issues
     except codec.DecodeError as exc:
