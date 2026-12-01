@@ -11,7 +11,7 @@
     {
       "name": "kg_search",
       "title": "Search the code graph",
-      "description": "Full-text search for nodes by concept when you have no node id; the usual\nentry point. Up to 10 ranked results with `path#Symbol` anchors. CamelCase\nnames match in split form.",
+      "description": "Full-text search for nodes by concept when you have no node id; the usual\nentry point. Up to 10 ranked results with `path#Symbol` anchors, and the\nmatching `requirements`. A higher `score` ranks first. A requirement's `score`\nis its FTS5 bm25 rank, negated and kept to 6 significant figures; it compares\nonly within this graph, and a value near zero on a small graph is still a match.\nCamelCase names match in split form.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -52,7 +52,7 @@
     {
       "name": "kg_node",
       "title": "Get a graph node",
-      "description": "Fetch one node by id, with anchors, description, edges, inbound edges,\nlinks and references. An unknown id returns `found: false` and `did_you_mean`.\nNo source text or neighbour details (use `kg_neighborhood`).",
+      "description": "Fetch one node by id, with anchors, description, edges, inbound edges,\nlinks, references, the requirements it serves and its known issues. An\nunknown id returns `found: false` and `did_you_mean`. No source text or\nneighbour details (use `kg_neighborhood`).",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -161,7 +161,7 @@
     {
       "name": "kg_find_by_path",
       "title": "Find nodes by file path",
-      "description": "Which node(s) own a source file, and what they connect to. Use when you\nhave a file and want its place in the map.",
+      "description": "Which node(s) own a source file, what they connect to, their known issues\nand the requirements they serve. Use when you have a file and want its place\nin the map.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -267,6 +267,113 @@
             "description": "The previous result's `next_offset`.",
             "minimum": 0,
             "type": "integer"
+          }
+        }
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_requirement",
+      "title": "Get a requirement",
+      "description": "One requirement with its state, each link with its state and the linked\nnode's description, and the nearest similar requirements. An unknown id\nreturns `found: false`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Requirement id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_requirements_for",
+      "title": "Find the requirements behind code",
+      "description": "The requirements that a node, or the nodes anchoring a file, serve, from\nthis graph and its peer graphs. Use before changing code.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "node_or_path": {
+            "description": "A node id, or a file path as in `kg_find_by_path`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_or_path"
+        ]
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_overlaps",
+      "title": "Find overlapping requirements and code",
+      "description": "Requirements that read alike, and pairs of nodes with no edge between them\nthat both implement one requirement.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "threshold": {
+            "default": 0.4,
+            "description": "Lowest similarity to report for a requirement pair, 0 to 1.",
+            "type": "number"
+          }
+        }
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_known_issues",
+      "title": "List known issues",
+      "description": "The defects recorded against the code, each with its state. `recheck`\nmeans the node's files changed since the issue was confirmed.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "node_or_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A node id or file path. Omit to list all."
           }
         }
       },
@@ -429,7 +536,7 @@
     {
       "name": "kg_delete_node",
       "title": "Delete graph nodes",
-      "description": "Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound\nedges and external links go with it. Edges from other nodes into it block the\ndelete unless `cascade_inbound=true`. Rejected whole if it would break the graph.",
+      "description": "Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound\nedges and external links go with it. Edges from other nodes into it block the\ndelete unless `cascade_inbound=true`. Requirement links from peer graphs do not\nblock the delete; the preview and the result list them, and they turn broken in\nthe peer. Rejected whole if it would break the graph.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -656,6 +763,354 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_upsert_requirement",
+      "title": "Create or update requirements",
+      "description": "Atomic: if any requirement is rejected nothing is written. Only supplied\nkeys change; `null` resets an optional one. `links` replaces the whole list,\nand a link kept unchanged keeps its fingerprint. Confirms nothing\n(`kg_confirm_requirement`). Returns each row changed and the `similar`\nrequirements: link to one that covers the rule instead of keeping a second\none.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requirements": {
+            "description": "One object per requirement.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "description": "A new requirement also needs `title`, `requirement` and `origin`.",
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "requirement": {
+                  "description": "What must hold.",
+                  "type": "string"
+                },
+                "acceptance": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "How to prove it holds."
+                },
+                "why": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`planned`, `partial` or `done`."
+                },
+                "gap": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "What is missing; only when `status` is not `done`."
+                },
+                "origin": {
+                  "description": "`stated` or `inferred`.",
+                  "type": "string"
+                },
+                "section": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "links": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "description": "`implemented-by` or `tested-by`.",
+                        "type": "string"
+                      },
+                      "node": {
+                        "description": "A node of this graph. Give `node` or `target`.",
+                        "type": "string"
+                      },
+                      "target": {
+                        "description": "`<peer-db>#<node>`, relative to `knowledge/`.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "requirements"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_delete_requirement",
+      "title": "Delete requirements",
+      "description": "Delete requirements and their links; previews unless `dry_run=false`. The\nlinked nodes stay. The preview lists the requirements and known issues whose text\ncites a deleted id (`cited_by`); the delete is refused until that text changes.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "description": "Requirement ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "default": true,
+            "description": "True previews and writes nothing; pass false to apply.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_confirm_requirement",
+      "title": "Confirm a requirement holds",
+      "description": "Record that the linked code meets the requirement, after checking it: stores\na fingerprint of the rule text and the files on each link. A link reads\n`suspect` once either changes. Returns each link's state before and after.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Requirement id.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The evidence: the test run or the code read.",
+            "type": "string"
+          },
+          "links": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Linked node ids or targets. Omit to confirm every link."
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_upsert_known_issue",
+      "title": "Create or update known issues",
+      "description": "Record a defect the code has today on the node where it lives. Atomic. Only\nsupplied keys change; `null` clears `workaround` and `url`. Moving an issue to\nanother node clears its confirmation. Confirms nothing (`kg_confirm_known_issue`).\nReturns each row changed, before and after.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "known_issues": {
+            "description": "One object per issue.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "description": "A new issue also needs `node` and `symptom`.",
+                  "type": "string"
+                },
+                "node": {
+                  "description": "The node that has the defect.",
+                  "type": "string"
+                },
+                "symptom": {
+                  "description": "What goes wrong, observably.",
+                  "type": "string"
+                },
+                "workaround": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The issue in a tracker."
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "known_issues"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_delete_known_issue",
+      "title": "Delete known issues",
+      "description": "Delete known issues, for example once a defect is fixed; previews unless\n`dry_run=false`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "description": "Known issue ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "default": true,
+            "description": "True previews and writes nothing; pass false to apply.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "kg_confirm_known_issue",
+      "title": "Confirm a known issue still exists",
+      "description": "Record that a defect still exists, after checking it: stores a fingerprint\nof the node's files, which clears `recheck`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Known issue id.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The evidence that the defect still exists.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
         "openWorldHint": false
       }
     }

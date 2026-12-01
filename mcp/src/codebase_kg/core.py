@@ -7,10 +7,11 @@ never imports fastmcp, so the always-on server stays small.
 
 `validate` checks arguments against each tool's `inputSchema` the way
 pydantic's lax mode does in fastmcp: an integral float or a numeric string is
-an integer, `"true"`/`"off"`/`1`/`0` are booleans, an unknown argument is
-refused, and a missing one takes its default. The write tools' list items keep
-only their required keys checked, because `edits` validates the rest, unknown
-keys included, and answers with a refusal.
+an integer, `"true"`/`"off"`/`1`/`0` are booleans, an integer, boolean or
+numeric string is a number, an unknown argument is refused, and a missing one
+takes its default. The write tools' list items keep only their required keys
+checked, because `edits` validates the rest, unknown keys included, and answers
+with a refusal.
 
 `Core.call_tool` resolves the session's graph, sends the call to a pool worker
 (or runs it here when `max_workers` is 0), and returns the `CallToolResult`.
@@ -37,6 +38,13 @@ SERVER_INFO = {"name": "codebase-kg", "version": shim.package_version()}
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
 _INT = re.compile(r"[+-]?[0-9]+(?:_[0-9]+)*(?:\.0*)?")
+_FLOAT = re.compile(
+    r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?|inf(?:inity)?|nan)", re.ASCII | re.IGNORECASE,
+)
+# pydantic trims Unicode White_Space only. A bare `str.strip()` also trims U+001C to U+001F.
+_FLOAT_SPACE = "\t\n\v\f\r \x85\xa0" + "".join(
+    map(chr, (0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)),
+)
 _TRUE = frozenset({"1", "on", "t", "true", "y", "yes"})
 _FALSE = frozenset({"0", "off", "f", "false", "n", "no"})
 _TYPES: dict[str, type] = {"string": str, "object": dict, "array": list}
@@ -72,6 +80,25 @@ def _boolean(value: Any, where: str) -> bool:
     raise ValueError(f"{where}: input should be a valid boolean, got {value!r}")
 
 
+def _number(value: Any, where: str) -> float:
+    if isinstance(value, (int, float)):
+        try:
+            return float(value)
+        except OverflowError:
+            pass
+    elif isinstance(value, str):
+        text = value
+        # As pydantic does: a string with an underscore is not trimmed, and only a leading, trailing or
+        # doubled underscore refuses it, so "1_.5" is a number and " 1_0" is not.
+        if "_" not in value:
+            text = value.strip(_FLOAT_SPACE)
+        elif not (value.startswith("_") or value.endswith("_") or "__" in value):
+            text = value.replace("_", "")
+        if _FLOAT.fullmatch(text):
+            return float(text)
+    raise ValueError(f"{where}: input should be a valid number, got {value!r}")
+
+
 def _check(schema: dict[str, Any], value: Any, where: str, items_shallow: bool) -> Any:
     if "anyOf" in schema:
         errors = []
@@ -90,13 +117,13 @@ def _check(schema: dict[str, Any], value: Any, where: str, items_shallow: bool) 
     elif kind == "boolean":
         value = _boolean(value, where)
     elif kind == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{where}: input should be a valid number")
+        value = _number(value, where)
     elif kind in _TYPES and not isinstance(value, _TYPES[kind]):
         raise ValueError(f"{where}: input should be a valid {kind}")
-    if "minimum" in schema and value < schema["minimum"]:
+    # Negated comparisons refuse NaN, as pydantic does; `value < minimum` would accept it.
+    if "minimum" in schema and not value >= schema["minimum"]:
         raise ValueError(f"{where}: input should be greater than or equal to {schema['minimum']}")
-    if "maximum" in schema and value > schema["maximum"]:
+    if "maximum" in schema and not value <= schema["maximum"]:
         raise ValueError(f"{where}: input should be less than or equal to {schema['maximum']}")
     if kind == "array" and "items" in schema:
         items = cast("list[Any]", value)

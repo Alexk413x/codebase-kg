@@ -8,10 +8,18 @@ from pathlib import Path
 from typing import Any
 
 from . import links
-from .edit_core import Change, EditError, apply
+from .edit_core import Change, EditError, apply, read_committed
 from .edit_nodes import prune_sources
-from .schema import REFERENCE_TABLE, has_reference_table
-from .store import CodeGraph
+from .requirement_peers import peer_requirement_links
+from .schema import (
+    KNOWN_ISSUE_TABLE,
+    REFERENCE_TABLE,
+    REQUIREMENT_LINK_TABLE,
+    has_known_issue_table,
+    has_reference_table,
+    has_requirement_table,
+)
+from .store import CodeGraph, StoreError
 
 
 def _impact(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
@@ -96,24 +104,98 @@ def _impact(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
         "references": cited,
         "baselines": baselines,
         "counterparts": counterparts,
+        "requirement_links": _requirement_links(conn, ids),
+        "known_issues": _known_issues(conn, ids),
     }
 
 
-def _preview(path: Path, ids: list[str]) -> dict[str, Any]:
-    """The same impact calculation, against the committed file, read-only.
+def _requirement_links(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, str]]:
+    if not has_requirement_table(conn):
+        return []
+    marks = ",".join("?" * len(ids))
+    return [
+        {"requirement_id": r["req_id"], "node": r["node_id"], "kind": r["kind"]}
+        for r in conn.execute(
+            f"SELECT req_id, node_id, kind FROM {REQUIREMENT_LINK_TABLE}"
+            f" WHERE node_id IN ({marks}) ORDER BY node_id, req_id, kind",
+            tuple(ids),
+        )
+    ]
 
-    A preview must never copy the graph: the point of `dry_run` is that nothing
-    can go wrong, and a code path that writes a temp file to tell you what a
-    delete would do has already done more than it promised.
+
+def _known_issues(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, str]]:
+    if not has_known_issue_table(conn):
+        return []
+    marks = ",".join("?" * len(ids))
+    return [
+        {"id": r["id"], "node": r["node_id"]}
+        for r in conn.execute(
+            f"SELECT id, node_id FROM {KNOWN_ISSUE_TABLE} WHERE node_id IN ({marks})"
+            " ORDER BY node_id, id",
+            tuple(ids),
+        )
+    ]
+
+
+def _peer_requirement_links(
+    path: Path, ids: list[str]
+) -> tuple[list[dict[str, str]], list[str]]:
+    """The peer requirement links that name `ids`, and a warning per peer skipped.
+
+    Peers are optional, so these links never block a delete (SCHEMA.md §14.6).
     """
-    graph = CodeGraph(path)  # refuses a file that is not a graph this server speaks
-    graph.close()
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
     try:
-        return _impact(conn, ids)
-    finally:
-        conn.close()
+        graph = CodeGraph(path)
+        try:
+            meta = graph.meta
+            external = [link for _, link in graph.external_links()]
+        finally:
+            graph.close()
+        found, warnings = peer_requirement_links(path, ids, meta, external)
+    except (StoreError, sqlite3.Error):
+        # An unreadable graph gets its own refusal from the preview or from `apply`.
+        return [], []
+    rows = [
+        {
+            "peer": str(link.peer),
+            "requirement_id": link.requirement.id,
+            "node": node_id,
+            "kind": link.link.kind,
+            "target": link.link.target or "",
+        }
+        for node_id in sorted(found)
+        for link in found[node_id]
+    ]
+    return rows, warnings
+
+
+def _peer_notes(rows: list[dict[str, str]], warnings: list[str]) -> list[str]:
+    notes: list[str] = []
+    if rows:
+        peers = sorted({row["peer"] for row in rows})
+        notes.append(
+            f"{len(rows)} requirement link(s) in peer graph(s) ({', '.join(peers)}) name "
+            f"these nodes. They do not block the delete, and they turn broken in the peer "
+            f"until it is edited"
+        )
+    return notes + warnings
+
+
+def _blocking_rows_message(impact: Mapping[str, Any]) -> str:
+    blockers: list[str] = []
+    rows = impact["requirement_links"]
+    if rows:
+        ids = sorted({r["requirement_id"] for r in rows})
+        blockers.append(f"{len(rows)} requirement link(s) (requirements: {', '.join(ids[:10])})")
+    rows = impact["known_issues"]
+    if rows:
+        ids = sorted(r["id"] for r in rows)
+        blockers.append(f"{len(rows)} known issue(s) ({', '.join(ids[:10])})")
+    return (
+        f"{' and '.join(blockers)} point at these nodes and ON DELETE RESTRICT blocks "
+        f"the delete. Remove or re-point those rows first; cascade_inbound does not "
+        f"remove them. Nothing was deleted."
+    )
 
 
 def _impact_notes(impact: Mapping[str, Any]) -> list[str]:
@@ -132,6 +214,18 @@ def _impact_notes(impact: Mapping[str, Any]) -> list[str]:
             f"{len(impact['inbound_edges'])} edge(s) point AT these nodes and are "
             f"protected by ON DELETE RESTRICT -- pass cascade_inbound to remove them, "
             f"or re-point them first"
+        )
+    if impact["requirement_links"]:
+        notes.append(
+            f"{len(impact['requirement_links'])} requirement link(s) point at these nodes "
+            f"and block the delete -- remove or re-point them first; cascade_inbound does "
+            f"not remove them"
+        )
+    if impact["known_issues"]:
+        notes.append(
+            f"{len(impact['known_issues'])} known issue(s) are anchored to these nodes "
+            f"and block the delete -- remove or re-point them first; cascade_inbound does "
+            f"not remove them"
         )
     if impact["counterparts"]:
         notes.append(
@@ -159,16 +253,20 @@ def delete_node(
         raise EditError("no node ids given")
 
     if dry_run:
-        impact = _preview(Path(path), wanted)
+        impact = read_committed(Path(path), lambda conn: _impact(conn, wanted))
+        peer_rows, peer_warnings = _peer_requirement_links(Path(path), wanted)
+        impact["peer_requirement_links"] = peer_rows
         return {
             "ok": True,
             "written": False,
             "dry_run": True,
             "path": Path(path).as_posix(),
             "would_delete": impact,
-            "notes": _impact_notes(impact),
+            "notes": _impact_notes(impact) + _peer_notes(peer_rows, peer_warnings),
             "next": "call again with dry_run=false to apply",
         }
+
+    peer_rows, peer_warnings = _peer_requirement_links(Path(path), wanted)
 
     def mutate(conn: sqlite3.Connection) -> list[Change]:
         impact = _impact(conn, wanted)
@@ -176,6 +274,8 @@ def delete_node(
             raise EditError(
                 f"no such node(s): {', '.join(impact['missing'])}. Nothing was deleted."
             )
+        if impact["requirement_links"] or impact["known_issues"]:
+            raise EditError(_blocking_rows_message(impact))
         changes: list[Change] = []
         if impact["inbound_edges"] and not cascade_inbound:
             raise EditError(
@@ -220,4 +320,6 @@ def delete_node(
 
     out = apply(path, mutate)
     out["dry_run"] = False
+    out["peer_requirement_links"] = peer_rows
+    out["notes"] = _peer_notes(peer_rows, peer_warnings)
     return out

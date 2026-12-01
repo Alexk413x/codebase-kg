@@ -13,7 +13,17 @@ allowed-tools:
   - mcp__codebase-kg__kg_remove_link
   - mcp__codebase-kg__kg_add_reference
   - mcp__codebase-kg__kg_remove_reference
+  - mcp__codebase-kg__kg_upsert_requirement
+  - mcp__codebase-kg__kg_delete_requirement
+  - mcp__codebase-kg__kg_confirm_requirement
+  - mcp__codebase-kg__kg_upsert_known_issue
+  - mcp__codebase-kg__kg_delete_known_issue
+  - mcp__codebase-kg__kg_confirm_known_issue
   - mcp__codebase-kg__kg_neighborhood
+  - mcp__codebase-kg__kg_requirement
+  - mcp__codebase-kg__kg_requirements_for
+  - mcp__codebase-kg__kg_overlaps
+  - mcp__codebase-kg__kg_known_issues
   - mcp__plugin_codebase-kg_codebase-kg__kg_search
   - mcp__plugin_codebase-kg_codebase-kg__kg_node
   - mcp__plugin_codebase-kg_codebase-kg__kg_find_by_path
@@ -23,7 +33,17 @@ allowed-tools:
   - mcp__plugin_codebase-kg_codebase-kg__kg_remove_link
   - mcp__plugin_codebase-kg_codebase-kg__kg_add_reference
   - mcp__plugin_codebase-kg_codebase-kg__kg_remove_reference
+  - mcp__plugin_codebase-kg_codebase-kg__kg_upsert_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_delete_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_confirm_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_upsert_known_issue
+  - mcp__plugin_codebase-kg_codebase-kg__kg_delete_known_issue
+  - mcp__plugin_codebase-kg_codebase-kg__kg_confirm_known_issue
   - mcp__plugin_codebase-kg_codebase-kg__kg_neighborhood
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirement
+  - mcp__plugin_codebase-kg_codebase-kg__kg_requirements_for
+  - mcp__plugin_codebase-kg_codebase-kg__kg_overlaps
+  - mcp__plugin_codebase-kg_codebase-kg__kg_known_issues
   - Read
   - Grep
   - Glob
@@ -57,7 +77,8 @@ Scope the change set (step 1) before picking one.
 
 `kg_upsert_node` for a description, an anchor list or an edge list; `kg_delete_node` for code that
 is gone; `kg_add_link` / `kg_remove_link` for a pointer into another graph;
-`kg_add_reference` / `kg_remove_reference` for the documentation a node depends on.
+`kg_add_reference` / `kg_remove_reference` for the documentation a node depends on. Requirement and
+known-issue rows have their own upsert, delete and confirm tools (step 5).
 
 ```
 kg_upsert_node(nodes=[{"id": "feed_ranker",
@@ -99,7 +120,9 @@ Two properties make this safe:
 Delete `.kg-export.json` when you are done — it is a working file, not an artifact.
 
 **Do not interleave the two in one refresh.** An export is a snapshot; building one taken before a
-write-tool call silently reverts that call, and the result looks like a clean rebuild.
+write-tool call silently reverts that call, and the result looks like a clean rebuild. In the bulk
+path, run the requirement and known-issue writes of step 5 after the build. Rows on a node you delete
+or rename are the exception: change them in the export (step 2).
 
 ## Workflow
 
@@ -147,7 +170,14 @@ For every changed file / feature, **read the current source** and reconcile its 
   `description` to current behavior, update `edges`.
 - **Deleted/renamed** units → **remove** or **rename** the node and fix every `edges` entry that
   pointed at it. (The builder will refuse the document otherwise, which is the safety net, not the
-  plan.)
+  plan.) A requirement link or a known issue on a node also blocks its delete (`ON DELETE RESTRICT`),
+  and `cascade_inbound` does not remove either. Move or remove those rows in the same change:
+  - **Write tools:** for a rename, create the new node first. Before `kg_delete_node`, send
+    `kg_upsert_requirement` with the replacement `links` list, then move each known issue with
+    `kg_upsert_known_issue` (`node`) or remove it with `kg_delete_known_issue`, which previews until
+    `dry_run=False`. A moved link has no fingerprint until you confirm it (step 5).
+  - **Export:** edit the `links` in the `requirements` array and the `node` entries in the
+    `known_issues` array.
 
 Keep descriptions inside the contract (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §5): one short line, ≤ 240 chars, present tense,
 no ticket ids, no dates, no "now does X instead of Y". If you find yourself narrating the change you
@@ -193,7 +223,34 @@ flag asserts you checked those files and `--rebaseline` asserts you checked ever
 either to clear a report you did not act on destroys the only signal that distinguishes a verified
 description from a plausible one.
 
-### 5. Commit
+### 5. Requirements and known issues
+Requirements are optional. They never block this skill, a commit or a push
+(`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §14, §15). For each node you added or changed:
+
+- **Look for a covering requirement first:** `kg_requirements_for` on the node or file, and the
+  `requirements` list that `kg_search` returns.
+- **Link to an existing requirement** when one covers the node. `links` replaces the whole list, so
+  read the row with `kg_requirement` first and send every link you keep. Each entry holds only
+  `kind` (`implemented-by` or `tested-by`) and either `node` or, for a node in another graph,
+  `target`. A link you send unchanged keeps its fingerprint. A `kg_requirements_for` row whose
+  `graph` is not `.` belongs to a peer graph, so edit it there.
+- **Otherwise, propose one** with `kg_upsert_requirement`: `id`, `title`, `requirement` and
+  `origin`. Use `inferred` for a rule you derived from code, and `stated` only when a person stated
+  it. Check the `similar` list the call returns. If one of those rows covers the rule, link to it and
+  remove your duplicate with `kg_delete_requirement`, which previews until `dry_run=False`.
+- **Check suspect links.** A confirmed link turns `suspect` when its code or the rule text changes.
+  Call `kg_confirm_requirement` only after you check that code against the rule text, with a `reason`
+  that names the evidence: a test run or a code read. In `links`, name the node ids or targets you
+  checked; omitting it confirms every link. Never confirm to clear a report. No other tool writes a
+  link fingerprint, and `rebaseline: true` does not confirm a requirement. In the export, never
+  write `fingerprint`, `cleared_reason` or `checked_reason` by hand.
+- **Check known issues** with `kg_known_issues`. `recheck` means the node's files changed since the
+  last confirmation, and `unchecked` means nobody has confirmed the issue. Read the code. If the
+  defect is fixed, remove the row with `kg_delete_known_issue` and `dry_run=False`. If it still
+  exists, call `kg_confirm_known_issue` with a `reason`. Record a newly found defect with
+  `kg_upsert_known_issue`: `id`, `node` and `symptom`, plus optional `workaround` and `url`.
+
+### 6. Commit
 Commit `knowledge/code_graph.db` alongside the source change.
 
 ## Rules
@@ -224,6 +281,7 @@ neither.
 Scope: <feature / commit range>
 Nodes: +<added> / ~<edited> / -<removed>
 Edges updated: <list>
+Requirements and known issues: <ids created / linked / confirmed / removed; left suspect or recheck; or none>
 Parity changes: <node-id: old → new, or none>
 Validation: <clean | findings>
 ```

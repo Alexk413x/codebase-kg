@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from codebase_kg import http_transport, shim
+from codebase_kg import core, http_transport, shim
 from codebase_kg.slipspace import bridge
 from test_shared_server import (
     Client,
@@ -535,7 +535,7 @@ def test_a_classic_stdio_client_is_served_through_the_bridge(bridged: Any, tmp_p
     assert init["protocolVersion"] == "2025-06-18" and init["serverInfo"]["name"] == "codebase-kg"
     assert init["capabilities"] == {"tools": {"listChanged": False}} and init["instructions"]
     listed = a.request("tools/list", {})["result"]
-    assert len(listed["tools"]) == 13 and "resultType" not in listed
+    assert listed["tools"] == core.CATALOG["tools"] and "resultType" not in listed
 
     b.initialize()
     assert [r["id"] for r in a.data("kg_search", query="widget")["results"]] == ["alpha_widget"]

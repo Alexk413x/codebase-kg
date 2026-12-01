@@ -16,13 +16,68 @@ merged back into a full document — not for rebuilding the graph from.
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 from . import cli, codec
+from .models import KnownIssue, Requirement, RequirementFormatError, RequirementLink
+from .schema import (
+    KNOWN_ISSUE_TABLE,
+    REQUIREMENT_LINK_TABLE,
+    REQUIREMENT_TABLE,
+    has_known_issue_table,
+    has_requirement_table,
+)
 from .store import CodeGraph, StoreError, discover_graph
 
 DEFAULT_SOURCE = Path("knowledge") / "code_graph.db"
+
+
+def read_requirements(
+    conn: sqlite3.Connection, linking: Collection[str] | None = None
+) -> list[Requirement]:
+    """Every requirement with its links; `conn` needs `sqlite3.Row` rows.
+
+    `linking` keeps the requirements with a link to one of those node ids.
+    """
+    if not has_requirement_table(conn):
+        return []
+    args: tuple[str, ...] = () if linking is None else tuple(linking)
+    marks = ",".join("?" * len(args))
+
+    def scoped(column: str) -> str:
+        if linking is None:
+            return ""
+        return (
+            f" WHERE {column} IN"
+            f" (SELECT req_id FROM {REQUIREMENT_LINK_TABLE} WHERE node_id IN ({marks}))"
+        )
+
+    links: dict[str, list[RequirementLink]] = {}
+    for row in conn.execute(
+        f"SELECT * FROM {REQUIREMENT_LINK_TABLE}{scoped('req_id')}"
+        " ORDER BY req_id, kind, coalesce(node_id, target)",
+        args,
+    ):
+        links.setdefault(row["req_id"], []).append(RequirementLink.from_row(row))
+    return [
+        Requirement.from_row(row, links=links.get(row["id"], []))
+        for row in conn.execute(
+            f"SELECT * FROM {REQUIREMENT_TABLE}{scoped('id')} ORDER BY id", args
+        )
+    ]
+
+
+def read_known_issues(conn: sqlite3.Connection) -> list[KnownIssue]:
+    """Every known issue; `conn` needs `sqlite3.Row` rows."""
+    if not has_known_issue_table(conn):
+        return []
+    return [
+        KnownIssue.from_row(row)
+        for row in conn.execute(f"SELECT * FROM {KNOWN_ISSUE_TABLE} ORDER BY id")
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,13 +122,33 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"[codebase-kg] no such node(s): {', '.join(missing)}\n")
         else:
             nodes = graph.all_nodes()
-        doc = codec.to_dict(graph.meta, nodes, graph.sources())
+        requirements = graph.read(read_requirements)
+        known_issues = graph.read(read_known_issues)
+        doc = codec.to_dict(
+            graph.meta,
+            nodes,
+            graph.sources(),
+            requirements=requirements,
+            known_issues=known_issues,
+        )
+    except (sqlite3.DatabaseError, RequirementFormatError) as exc:
+        sys.stderr.write(f"[codebase-kg] cannot export {source}: {exc}\n")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - git's textconv driver needs a message, not a traceback
+        sys.stderr.write(
+            f"[codebase-kg] cannot export {source}: {type(exc).__name__}: {exc}\n"
+        )
+        return 1
     finally:
         graph.close()
 
     text = cli.dumps(doc, indent=args.indent)
     if args.out:
-        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        try:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"[codebase-kg] cannot write {args.out}: {exc}\n")
+            return 1
         print(f"[codebase-kg] wrote {args.out} ({len(doc['nodes'])} nodes)")
     else:
         # Bytes, not console-encoded text: git's textconv driver reads this

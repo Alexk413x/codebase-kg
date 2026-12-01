@@ -13,6 +13,7 @@ bottom prove nothing about parity moved.
 
 from __future__ import annotations
 
+import ast
 import sqlite3
 from pathlib import Path
 
@@ -100,6 +101,57 @@ def test_the_table_is_part_of_this_graphs_schema() -> None:
     con.close()
 
 
+def _own_package_imports(source: str) -> list[str]:
+    """Every import in `source`, at any depth, that needs the codebase_kg package."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level or module.split(".")[0] == "codebase_kg":
+                found.append("." * node.level + module)
+        elif isinstance(node, ast.Import):
+            found += [a.name for a in node.names if a.name.split(".")[0] == "codebase_kg"]
+    return found
+
+
+def test_this_copy_imports_nothing_from_its_own_package() -> None:
+    """Another graph copies `links.py` alone (SCHEMA.md §12)."""
+    source = Path(links.__file__).read_text(encoding="utf-8")
+    assert _own_package_imports(source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from .models import Meta",
+        "from . import export",
+        "from ..codebase_kg import models",
+        "import codebase_kg",
+        "import codebase_kg.models",
+        "import sqlite3, codebase_kg.schema as schema",
+        "from codebase_kg import schema",
+        "from codebase_kg.models import Meta",
+        "def f():\n    from . import staleness",
+        "if TYPE_CHECKING:\n    from .models import Meta",
+    ],
+)
+def test_the_import_check_reports_each_forbidden_form(source: str) -> None:
+    assert len(_own_package_imports(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from __future__ import annotations",
+        "import sqlite3",
+        "from collections.abc import Iterable",
+        "import codebase_kg_other",
+    ],
+)
+def test_the_import_check_allows_other_modules(source: str) -> None:
+    assert _own_package_imports(source) == []
+
+
 # --- the table's own constraints ----------------------------------------------
 @pytest.fixture
 def conn():
@@ -147,6 +199,12 @@ def test_one_node_cannot_give_one_target_two_kinds(conn) -> None:
         ("cartographer_graph.db#rpn-main", "cartographer_graph.db#rpn-main"),
         (r"sub\dir\g.db#node", "sub/dir/g.db#node"),
         ("knowledge/cartographer_graph.db#x", "cartographer_graph.db#x"),
+        ("./cartographer_graph.db#x", "cartographer_graph.db#x"),
+        ("sub//./dir/g.db#x", "sub/dir/g.db#x"),
+        ("./knowledge/g.db#x", "g.db#x"),
+        ("../../peer/./knowledge//g.db#x", "../../peer/knowledge/g.db#x"),
+        ("../g.db#x", "../g.db#x"),
+        ("g.db#a/./b//c", "g.db#a/./b//c"),
     ],
 )
 def test_a_target_is_stored_in_one_canonical_form(raw, expected) -> None:
@@ -155,7 +213,22 @@ def test_a_target_is_stored_in_one_canonical_form(raw, expected) -> None:
     assert ExternalLink(raw).target == expected
 
 
-@pytest.mark.parametrize("bad", ["g.db", "#x", "g.db#", ""])
+def test_external_links_that_differ_only_by_dot_segments_collapse() -> None:
+    assert links.dedupe([ExternalLink("g.db#x"), ExternalLink("./g.db#x")]) == [
+        ExternalLink("g.db#x")
+    ]
+    assert links.split_target("./g.db#x") == ("g.db", "x")
+
+
+def test_a_dot_segment_target_resolves(
+    tmp_path: Path,
+) -> None:
+    _screen_graph(tmp_path / "g.db", ["x"], table="node", declare=False)
+    assert links.resolve(tmp_path, "./g.db#x") is Resolution.OK
+    assert links.resolve(tmp_path, ".//g.db#nope") is Resolution.DANGLING
+
+
+@pytest.mark.parametrize("bad", ["g.db", "#x", "g.db#", "", "./#x", "./g.db#"])
 def test_a_target_missing_either_half_is_refused(bad) -> None:
     with pytest.raises(LinkError):
         links.split_target(bad)
@@ -304,11 +377,12 @@ def test_a_link_survives_the_export_build_round_trip(tmp_path: Path) -> None:
     finally:
         g.close()
 
-    _, nodes, _ = codec.from_dict(doc)
+    decoded = codec.decode(doc)
+    nodes = decoded.nodes
     assert nodes[0].links == [ExternalLink("cartographer_graph.db#rpn-main", "presented-by")]
 
     rebuilt = tmp_path / "knowledge" / "again.db"
-    build(rebuilt, *codec.from_dict(doc)[:2])
+    build(rebuilt, decoded.meta, nodes)
     g2 = CodeGraph(rebuilt)
     try:
         assert node_of(g2, "rpn_screen").links == nodes[0].links
@@ -495,7 +569,7 @@ def test_the_codec_refuses_an_absolute_target() -> None:
         "nodes": [{"id": "a", "kind": "K", "external_links": ["/etc/other.db#x"]}],
     }
     with pytest.raises(codec.DecodeError, match="relative to knowledge/"):
-        codec.from_dict(doc)
+        codec.decode(doc)
 
 
 def test_insert_refuses_an_escaping_target(conn) -> None:

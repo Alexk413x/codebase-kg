@@ -212,6 +212,9 @@ def test_every_tool_is_registered_and_no_others() -> None:
         "kg_find_by_path", "kg_find_by_link", "kg_find_by_reference",
         "kg_upsert_node", "kg_delete_node", "kg_add_link", "kg_remove_link",
         "kg_add_reference", "kg_remove_reference",
+        "kg_requirement", "kg_requirements_for", "kg_overlaps", "kg_known_issues",
+        "kg_upsert_requirement", "kg_delete_requirement", "kg_confirm_requirement",
+        "kg_upsert_known_issue", "kg_delete_known_issue", "kg_confirm_known_issue",
     }
 
 
@@ -223,8 +226,18 @@ def _mcp_tools() -> list[Any]:
 
 QUERY_TOOLS = {
     "kg_search", "kg_node", "kg_neighborhood", "kg_find_by_kind", "kg_find_by_path",
-    "kg_find_by_link", "kg_find_by_reference",
+    "kg_find_by_link", "kg_find_by_reference", "kg_requirement", "kg_requirements_for",
+    "kg_overlaps", "kg_known_issues",
 }
+DESTRUCTIVE_TOOLS = {
+    "kg_delete_node", "kg_remove_link", "kg_remove_reference", "kg_delete_requirement",
+    "kg_delete_known_issue",
+}
+REPEATABLE_TOOLS = {
+    "kg_upsert_node", "kg_add_link", "kg_add_reference", "kg_upsert_requirement",
+    "kg_upsert_known_issue",
+}
+CONFIRM_TOOLS = {"kg_confirm_requirement", "kg_confirm_known_issue"}
 
 
 def _properties(schema: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -254,20 +267,21 @@ def test_annotations_mark_queries_read_only_and_writes_closed_world() -> None:
         for t in _mcp_tools()
         if t.annotations is not None
     }
-    assert set(hints) == QUERY_TOOLS | {
-        "kg_upsert_node", "kg_delete_node", "kg_add_link", "kg_remove_link",
-        "kg_add_reference", "kg_remove_reference",
-    }
+    assert set(hints) == QUERY_TOOLS | DESTRUCTIVE_TOOLS | REPEATABLE_TOOLS | CONFIRM_TOOLS
     for name in QUERY_TOOLS:
         assert hints[name] == {"readOnlyHint": True, "openWorldHint": False}, name
-    for name in ("kg_delete_node", "kg_remove_link", "kg_remove_reference"):
+    for name in DESTRUCTIVE_TOOLS:
         assert hints[name] == {
             "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False,
         }, name
-    for name in ("kg_upsert_node", "kg_add_link", "kg_add_reference"):
+    for name in REPEATABLE_TOOLS:
         assert hints[name] == {
             "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
             "openWorldHint": False,
+        }, name
+    for name in CONFIRM_TOOLS:
+        assert hints[name] == {
+            "readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
         }, name
 
 

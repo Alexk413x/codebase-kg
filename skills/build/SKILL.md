@@ -34,6 +34,11 @@ graph instead. That instruction does not apply here — a bootstrap re-derives f
 and the graph you are about to replace is not the authority. Run the denied search again: a repeat
 of a denied search always passes. Subagents are informed rather than denied.
 
+The replacement graph holds only what the new JSON document carries. Before you write that document,
+export the old graph with the runner below, and copy its `requirements` and `known_issues` arrays
+into the new document (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §14.9, §15). Keep the node ids that those
+rows name, or repoint the rows: the builder refuses a link or a known issue that names a missing node.
+
 > **Run the graph CLIs through the Bash tool with the plugin's runner.** It needs only `uv` on
 > `PATH`, works from any repo, and builds no environment. The same runner takes `build`,
 > `export`, `migrate` and `upgrade`:
@@ -139,7 +144,39 @@ If `coverage.declared` is `false`, go back to step 2 and write `covers`. A graph
 declared its scope cannot report a file type it never covered, so a clean result at this point is
 not evidence of anything.
 
-### 6. Commit
+### 6. Record requirements and known issues (optional)
+Requirement and known-issue rows (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §14, §15) never block this
+skill, a build, a commit or a push. A graph with none is complete. Their write tools need a built
+graph, so call them after validation is clean. A build from a JSON document written before a
+write-tool call silently drops that call's rows, so export again before any later rebuild. This
+skill pre-approves no write tools, so a write call may prompt. Reads run through the CLI:
+
+```bash
+uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" query kg_requirements_for '{"node_or_path": "feed_ranker"}'
+uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" query kg_requirement '{"id": "RULE-1"}'
+```
+
+For each node you add or change, link it to an existing requirement that covers it, or propose a new
+one:
+
+- **Check first.** Run `kg_requirements_for` on the node. Do not write a rule it returns a second
+  time.
+- **Propose.** `kg_upsert_requirement` takes a `requirements` list. A new row needs `id`, `title`,
+  `requirement` and `origin`: `inferred` for a rule you derive from code, `stated` only when a person
+  stated it. `status` defaults to `planned`, so set it to match what the code meets. Each `links`
+  entry is `{"kind": "implemented-by", "node": "<node id>"}`; `kind` can also be `tested-by`, and
+  `target` replaces `node` for a node in another graph.
+- **Reuse.** The call returns the `similar` existing rows. If one covers the rule, link the node to
+  that row and delete the duplicate you wrote (`kg_delete_requirement` with `dry_run=false`).
+- **Extend a row.** `links` replaces the whole list. Read the row with `kg_requirement` first, then
+  send each existing link (only `kind` plus `node` or `target`) with the new one.
+- **Confirm only with evidence.** Call `kg_confirm_requirement` with `id`, a `reason` that names the
+  test run or the code read, and the checked node ids or targets in `links` (omitting `links`
+  confirms all of them). Otherwise leave links unconfirmed. Never confirm to clear a report.
+- **Known issues.** To record a defect you find while reading the code, call `kg_upsert_known_issue`
+  with a `known_issues` list: `id`, `node` and `symptom`, plus optional `workaround` and `url`.
+
+### 7. Commit
 Add these lines to the repo's `.gitattributes`, then commit the graph:
 
 ```
@@ -154,16 +191,16 @@ lines, so a repo that overrides `graph_path` still matches. If the repo has othe
 only `knowledge/code_graph.db binary diff=codegraph`, so a blanket `*.db` does not reroute them. Step
 7 of `/codebase-kg:setup` makes the same check.
 
-### 7. Wire the repo
+### 8. Wire the repo
 Run `/codebase-kg:setup` once. It is idempotent and non-destructive: it vendors the advisory
 pre-commit and pre-push staleness checks into the repo's hooks dir and registers the textconv driver
-step 6 just declared the attribute for. Without it a freshly built graph has no wiring at all —
+step 7 just declared the attribute for. Without it a freshly built graph has no wiring at all —
 nothing reports when the code moves away from it.
 
 The search gate and the commit-time check ship inside the plugin and need no install; they activate on
 their own when the repo has a graph.
 
-### 8. Parity (only if paired)
+### 9. Parity (only if paired)
 If a `counterpart` repo exists, leave parity fields out of this pass and hand off to `link`,
 which reads both codebases. Building one side cleanly first is the right order.
 

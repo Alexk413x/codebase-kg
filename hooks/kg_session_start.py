@@ -24,6 +24,9 @@ Windows outside WSL, once for the machine, and one line in WSL when the project
 is on a Windows drive, once for the project. Its only write is the record of
 which hints were shown, in the plugin's cache folder.
 
+It also prints one line when the graph has suspect requirement links
+(`requirement_line`), wired or not.
+
 `SKIP_KG` skips all of it, the Codex config refresh included.
 
 The notice is silent unless every one of these holds:
@@ -51,22 +54,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _codex_config import refresh as refresh_codex_config
 from _config import (
+    _rows,
     as_local_path,
     find_graph,
     graph_meta,
     load_config,
+    norm_root,
     project_dir,
     read_state,
     skip_kg,
     write_state,
 )
-from _shim_loader import load_shim
+from _shim_loader import load_checker, load_shim
 
 DEFAULT_HOOKS_DIR = ".githooks"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_MANIFEST = PLUGIN_ROOT / ".claude-plugin" / "plugin.json"
-# hooks.json gives this hook 10 s. Every git call below shares one deadline a little
-# inside that, so a stale pin on an offline machine cannot push the hook past it.
+# hooks.json gives this hook 10 s. Every git call and the requirement-link digests
+# share one deadline a little inside that, so a stale pin on an offline machine or a
+# large source file set cannot push the hook past it.
 HOOK_BUDGET = 8.0
 GIT_TIMEOUT = 3
 REPIN_TIMEOUT = 4
@@ -84,7 +90,7 @@ def _timeout(cap: float) -> float | None:
 # export a graph at that schema, and `git diff` on the graph fails. Add a row with
 # every schema bump (docs/RELEASING.md); test_session_start.py checks the newest
 # schema has one.
-SCHEMA_SINCE = {4: "0.7.0"}
+SCHEMA_SINCE = {4: "0.7.0", 5: "0.19.0"}
 _PINNED_TAG = re.compile(r"codebase-kg--v(\d+(?:\.\d+)*)")
 _PIN_SOURCE = re.compile(
     r"git\+(?P<url>[^\s\"'#]+?)@codebase-kg--v(?P<version>\d+(?:\.\d+)*)"
@@ -240,10 +246,17 @@ def unreadable_pin(graph: Path, pinned: str) -> str | None:
     return None
 
 
-def advice(proj: Path) -> str | None:
-    """The one line to print, or None to stay silent."""
+def locate(proj: Path) -> tuple[dict[str, object], Path | None]:
+    """The per-clone config and the graph file, which is None when the repo has no graph."""
     cfg = load_config(proj)
-    graph = find_graph(proj, cfg)
+    return cfg, find_graph(proj, cfg)
+
+
+def advice(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
+    """The one line to print, or None to stay silent."""
+    _, graph = located or locate(proj)
     if graph is None:
         return None
     if _git(proj, "rev-parse", "--is-inside-work-tree") != "true":
@@ -304,6 +317,40 @@ def advice(proj: Path) -> str | None:
     )
 
 
+def requirement_line(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
+    # Caught here, not in main(): a failure must not drop the other lines, one of
+    # which reports a pin that is already moved.
+    try:
+        if _timeout(HOOK_BUDGET) is None:
+            return None
+        cfg, graph = located or locate(proj)
+        if graph is None:
+            return None
+        if not _rows(graph, "SELECT 1 FROM requirement_link WHERE fingerprint IS NOT NULL LIMIT 1"):
+            return None
+        checker = load_checker()
+        links = checker.read_requirement_links(graph)
+        if not links:
+            return None
+        base = proj / norm_root(str(cfg.get("root") or graph_meta(graph, "root")))
+        digests: dict[str, str] = {}
+        for path in checker.link_paths(links):
+            # A partial set of digests would give a count that is too low.
+            if _timeout(HOOK_BUDGET) is None:
+                return None
+            try:
+                if (base / path).is_file():
+                    digests[path] = checker.content_sha((base / path).read_bytes())
+            except OSError:
+                continue
+        count = checker.suspect_count(links, digests)
+        return checker.suspect_text(count) if count > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def on_windows() -> bool:
     return sys.platform == "win32"
 
@@ -347,7 +394,9 @@ def _hint_once(key: str, text: str) -> str | None:
     return text if write_state(record, seen) else None
 
 
-def platform_hint(proj: Path) -> str | None:
+def platform_hint(
+    proj: Path, located: tuple[dict[str, object], Path | None] | None = None
+) -> str | None:
     """One line about where the project runs, at most once, or None.
 
     On Windows outside WSL it names WSL 2, once for the machine. In WSL with the project on a
@@ -357,8 +406,8 @@ def platform_hint(proj: Path) -> str | None:
     """
     if os.environ.get(PLATFORM_HINT_ENV, "").strip().lower() in {"off", "0", "false", "no"}:
         return None
-    cfg = load_config(proj)
-    if cfg.get("platform_hint") is False or find_graph(proj, cfg) is None:
+    cfg, graph = located or locate(proj)
+    if cfg.get("platform_hint") is False or graph is None:
         return None
     if on_windows():
         return _hint_once(
@@ -391,7 +440,12 @@ def main() -> None:
             return
         cwd = data.get("cwd")
         proj = project_dir(cwd if isinstance(cwd, str) else None)
-        messages = [advice(proj), platform_hint(proj)]
+        located = locate(proj)
+        messages = [
+            advice(proj, located),
+            requirement_line(proj, located),
+            platform_hint(proj, located),
+        ]
         if "--codex" in sys.argv[1:]:
             messages.append(refresh_codex_config(PLUGIN_ROOT))
         text = "\n".join(m for m in messages if m)

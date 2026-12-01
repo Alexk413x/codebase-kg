@@ -118,7 +118,7 @@ class LinkError(ValueError):
 def normalize_target(target: str) -> str:
     """Canonical form: posix separators, relative to `knowledge/`.
 
-    Two rewrites, each closing a way the same link ends up stored as two
+    Three rewrites, each closing a way the same link ends up stored as two
     different strings:
 
     * Backslashes become forward slashes. A link written on Windows and read on
@@ -130,11 +130,21 @@ def normalize_target(target: str) -> str:
       the check quietly downgrades from "dangling link" (an error) to "peer
       absent" (a warning). A check that softens itself is worse than one that is
       loudly wrong.
+    * `./` segments and doubled slashes in the `<db-file>` part collapse, as in an
+      anchor path (SCHEMA.md §6.1). A leading `..` stays.
     """
     out = str(target).replace("\\", "/").strip()
     prefix = KNOWLEDGE_DIR + "/"
-    out = out.removeprefix(prefix)
-    return out
+    if not out.startswith(prefix):
+        out = _fold_segments(out)
+    return _fold_segments(out.removeprefix(prefix))
+
+
+def _fold_segments(target: str) -> str:
+    db_file, sep, rest = target.partition(SEPARATOR)
+    kept = [part for part in db_file.split("/") if part not in ("", ".")]
+    root = "/" if db_file.startswith("/") else ""
+    return root + "/".join(kept) + sep + rest
 
 
 def _check_db_file(target: str, db_file: str) -> None:

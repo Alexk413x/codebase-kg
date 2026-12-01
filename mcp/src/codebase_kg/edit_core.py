@@ -9,14 +9,17 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from . import tools, upgrade, writer
-from .schema import SCHEMA_VERSION
-from .store import CodeGraph
+from .store import CodeGraph, StoreError
+
+_T = TypeVar("_T")
 
 
 class EditError(ValueError):
@@ -48,6 +51,56 @@ class Change:
         }
 
 
+def refuse_repeated_ids(ids: list[str], what: str) -> None:
+    """Refuse a call that names one `what` (a row noun such as `known issue`) twice."""
+    repeated = sorted(i for i, count in Counter(ids).items() if count > 1)
+    if repeated:
+        raise EditError(
+            f"the same {what} appears twice in one call: {', '.join(repeated)}. "
+            "Nothing was written."
+        )
+
+
+def row_change(
+    table: str,
+    key: str,
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any] | None,
+    skip: Collection[str] = (),
+) -> list[Change]:
+    """The `Change` for a row that went from `before` to `after`, or none when it did not move.
+
+    A created or deleted row lists every field it holds. An updated row lists the fields
+    whose value differs. `skip` names fields left out.
+    """
+    old, new = before or {}, after or {}
+    moved = {
+        name: (old.get(name), new.get(name))
+        for name in dict.fromkeys([*old, *new])
+        if name not in skip and (before is None or after is None or old.get(name) != new.get(name))
+    }
+    if not moved:
+        return []
+    action = "created" if before is None else "deleted" if after is None else "updated"
+    return [Change(table, key, action, moved)]
+
+
+def read_committed(path: Path, read: Callable[[sqlite3.Connection], _T]) -> _T:
+    """Run `read` against the committed graph at `path`, for a delete preview.
+
+    A preview must never copy the graph: the point of `dry_run` is that nothing can go
+    wrong, and a code path that writes a temp file to tell you what a delete would do
+    has already done more than it promised.
+    """
+    try:
+        CodeGraph(path).close()  # refuses a file that is not a graph this server speaks
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            return read(conn)
+    except (StoreError, sqlite3.Error) as exc:
+        raise EditError(f"cannot preview the delete: {exc}") from exc
+
+
 #: A mutation runs inside the transaction and returns what it changed. Returning
 #: nothing means "nothing moved", and the copy is discarded rather than swapped
 #: in -- so a no-op edit leaves the file's bytes and its git diff alone.
@@ -76,6 +129,9 @@ def _blocking(report: Mapping[str, Any]) -> set[str]:
     are advisory by design (SCHEMA.md §6.3, GRAPH-LINKS.md §4) -- blocking on them
     would reject an edit for a fact about the source tree that the edit neither
     caused nor can fix, which is how a check trains people to bypass it.
+
+    A requirement finding leaves out `message`, so rewording that text does not
+    make an old finding read as new.
     """
     out = {f"counterpart {i['node']}: {i['issue']}" for i in report["counterpart_issues"]}
     out |= {f"description {i['node']}: {i['issue']}" for i in report["description_issues"]}
@@ -83,11 +139,16 @@ def _blocking(report: Mapping[str, Any]) -> set[str]:
     out |= {
         f"external-link {i['node']} -> {i['target']}: {i['issue']}"
         for i in report["external_link_issues"]
-        if i["severity"] == "error"
+        if tools.is_error(i)
     }
     out |= {
         f"reference {i['node']} {i['url']} -> {i['narrows_to']}: {i['issue']}"
         for i in report["reference_issues"]
+    }
+    out |= {
+        f"requirement {i['req_id']} {i['kind']} {i.get('node') or i.get('target')}: broken"
+        for i in report.get("requirement_issues", [])
+        if tools.is_error(i)
     }
     out |= {f"coverage gap: {p}" for p in report["coverage"].get("gaps", [])}
     return out
@@ -98,7 +159,7 @@ def _advisory(report: Mapping[str, Any]) -> set[str]:
     return {
         f"external-link {i['node']} -> {i['target']}: {i['issue']}"
         for i in report["external_link_issues"]
-        if i["severity"] != "error"
+        if not tools.is_error(i)
     }
 
 
@@ -165,14 +226,23 @@ def _land_canonical(edited: Path, target: Path) -> None:
     order as the edit happened to produce them. Reading the content back and
     handing it to `writer.build` is what `export -> build` does, so the file that
     lands is byte-identical to a rebuild of the same content (writer.py, top).
-    Baselines (`sources`) are passed through and no source tree is given, so no
-    digest is recomputed. A v3 graph is rebuilt as v3: only a written reference
-    moves it to v4, and that already happened on the copy.
+    Baselines (`sources`), requirement rows and known-issue rows are passed
+    through, fingerprints included, and no source tree is given, so no digest is
+    recomputed. The build keeps the version stamped on the copy: only the
+    mutation moves a graph to a later schema (SCHEMA.md §13, §14.10).
     """
     try:
-        version, meta, nodes, sources = upgrade.read_any_version(edited)
+        graph = upgrade.read_graph(edited)
         # build() replaces `target` atomically from its own temp file.
-        writer.build(target, meta, nodes, sources=sources, keep_v3=version < SCHEMA_VERSION)
+        writer.build(
+            target,
+            graph.meta,
+            graph.nodes,
+            sources=graph.sources,
+            version=graph.version,
+            requirements=graph.requirements,
+            known_issues=graph.known_issues,
+        )
     except (writer.BuildError, upgrade.UpgradeError) as exc:
         raise EditError(str(exc)) from exc
 

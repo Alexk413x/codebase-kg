@@ -2,6 +2,71 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## [0.19.0] — 2026-11-30 — Requirements and known issues in the graph, reported when their code changes
+
+### Added
+
+- Requirements: rows that state what the code must do and how to prove it, linked to the nodes that
+  implement them (`implemented-by`) and test them (`tested-by`). An agent can look up the rules a
+  file serves before it changes the file. A link can also name a node in another committed graph.
+  Requirements are optional and never block a build, a tool, a commit or a push.
+- Link states, which show the rules that nobody has checked against the current code. A
+  confirmation stores a fingerprint of the `requirement` and `acceptance` text and of the node's
+  anchored files. A link is `confirmed`, `suspect` (the text or a file changed since then),
+  `unconfirmed`, `unverifiable` (a peer graph or source file is not in reach) or `broken` (a
+  malformed target, or a peer graph without that node). A requirement takes the worst state of its
+  links, and one without links is `unlinked`.
+- Known issues: defects the code has today, each on the node where it lives, so the next agent does
+  not rediscover one or build on it. An issue reports `unchecked` until confirmed, then `checked`,
+  and `recheck` once the node's files change. It reports `unverifiable` when a confirmed issue's
+  files are not in reach.
+- Ten tools:
+  - Read: `kg_requirement`, `kg_requirements_for` (the requirements behind a node or file),
+    `kg_overlaps` (requirements that read alike, and nodes with no edge between them that implement
+    the same requirement) and `kg_known_issues`. `kg_cli.py query` runs them too.
+  - Write: `kg_upsert_requirement` (returns similar existing requirements), `kg_delete_requirement`,
+    `kg_confirm_requirement`, `kg_upsert_known_issue`, `kg_delete_known_issue` and
+    `kg_confirm_known_issue`. The deletes preview unless `dry_run=false`. Only the two confirm tools
+    write a fingerprint, and each needs a reason.
+- Requirement text and known-issue symptoms cannot hold dates, change narrative or ticket ids. A
+  requirement id is allowed as a cross-reference, and a ticket goes in a known issue's `url`.
+- New fields on the read tools: `kg_node` returns `requirements` and `known_issues`;
+  `kg_find_by_path` returns `requirements`, and `known_issues` on each node; `kg_search` lists
+  matching `requirements`; `kg_stats` counts requirements, link states and known issues; and
+  `kg_validate` returns `requirement_issues`, where only a `broken` link counts against `ok`.
+- The authoring JSON carries top-level `requirements` and `known_issues` arrays. An export writes
+  them and a build reads them back, fingerprints included.
+- Advisory reports from the hooks, which check only links to nodes in the same graph:
+  - Session start prints a line when links are suspect.
+  - Claude Code's commit check and the `pre-commit` git hook list the requirements on the committed
+    or staged files.
+  - The `pre-push` git hook prints the suspect count. A push is still blocked only by stale mapped
+    files.
+- The query skill answers which requirements a file serves and which known issues it has. In Claude
+  Code, the hook that allows graph writes without a permission prompt covers all twelve write tools.
+
+### Changed
+
+- Schema v5 adds the `requirement`, `requirement_link`, `requirement_fts` and `known_issue` tables.
+  v3 and v4 graphs open and behave as before, with the new read fields empty. They show no
+  requirements from peer graphs until they are v5. A graph becomes v5 through `kg_cli.py upgrade`,
+  any export → build, or the first requirement or known issue written with a write tool. A reference
+  written to a v3 graph moves it to v4, not v5.
+- Before a repo's graph becomes v5, update the plugin for everyone who works on the repo. Any
+  refresh that rebuilds the graph makes it v5, with or without requirements. An older server cannot
+  read the new rows, so it refuses the graph and asks for a plugin update. `git diff` on the graph
+  fails in a clone whose diff driver pins a release below 0.19.0. The session-start hook moves that
+  pin once the 0.19.0 tag is published; the committed `install.sh` keeps its pin until setup is
+  re-run.
+- `kg_pre_commit.py` and `kg_pre_push.py` are vendored into repos. A wired repo gets their
+  requirement reports only after you run `/codebase-kg:setup`, which copies them again, and commit
+  the result. Older copies keep checking for drift. The session-start line and Claude Code's commit
+  check come from the plugin and need no copy.
+- `kg_delete_node` refuses a node that has requirement links or known issues, also with
+  `cascade_inbound=true`. The preview lists them; remove them or move them to another node first.
+- An unexpected failure in `kg_cli.py export`, `upgrade` or `query` prints a message instead of a
+  traceback. `kg_pre_commit.py` prints a message and exits 0 on one.
+
 ## [0.18.1] — 2026-11-26 — Installing the same version again no longer restarts the server
 
 ### Fixed

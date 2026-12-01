@@ -31,6 +31,12 @@ become noisy, so the standing backlog gets a line and nothing more; the push
 hook is where it is argued with. Without that line the backlog is invisible at
 both hooks, which is how one repo accumulated 47 stale files unnoticed.
 
+After the staged report and that standing line, it lists the requirements whose
+linked nodes anchor a staged file, one line per file. It reads the graph's
+requirement links through `kg_pre_push`. The list is silent on graphs without
+requirement tables and when nothing staged is linked, and it never changes the
+exit status.
+
 It stays advisory. Exit status is always 0.
 
 Skip with `SKIP_KG=1`, or `git commit --no-verify` to skip every hook.
@@ -58,6 +64,7 @@ from kg_pre_push import (
     parse_name_status,
     read_graph,
     repo_staleness,
+    requirements_on_changed,
     stale_nodes,
     standing_line,
 )
@@ -72,17 +79,36 @@ def staged_files() -> list[tuple[str, str]]:
     return parse_name_status(_git("diff", "--cached", "--name-status"))
 
 
+def _emit_requirements(db: Path, root: str, changed: list[tuple[str, str]]) -> None:
+    if not changed:
+        return
+    found = requirements_on_changed(db, root, changed)
+    if not found:
+        return
+    msg = ["[codebase-kg] Requirements on staged files (kg_requirement shows each):"]
+    msg += [f"[codebase-kg]   {rel}: {named}" for rel, named in found]
+    print("\n".join(msg), file=sys.stderr)
+
+
 def main() -> int:
+    try:
+        _run()
+    except Exception as exc:  # noqa: BLE001 - never fail a commit over this
+        print(f"[codebase-kg] commit check did not finish: {exc}", file=sys.stderr)
+    return 0  # advisory, always
+
+
+def _run() -> None:
     if os.environ.get("SKIP_KG", "").strip():
-        return 0
+        return
     repo = Path(_git("rev-parse", "--show-toplevel").strip() or ".").resolve()
     cfg = load_config(repo)
     graph_rel = find_graph_rel(repo, cfg)
     if graph_rel is None:
-        return 0
+        return
     graph = read_graph(repo / graph_rel)
     if graph is None:
-        return 0
+        return
     root = norm_root(cfg.get("root") or graph.root)
 
     changed = staged_files()
@@ -114,7 +140,7 @@ def main() -> int:
             standing_line(split.stale, stale_nodes(graph, split.stale), graph_rel),
             file=sys.stderr,
         )
-    return 0  # advisory, always
+    _emit_requirements(repo / graph_rel, root, changed)
 
 
 if __name__ == "__main__":

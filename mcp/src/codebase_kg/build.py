@@ -6,7 +6,7 @@
 
 This is what `/codebase-kg:build` and `/codebase-kg:refresh` call once the agent
 has derived nodes from source. Validation is deliberately loud: a rejected build
-names the node and the rule it broke, so the agent can fix that node rather than
+names the row and the rule it broke, so the agent can fix that row rather than
 regenerate everything.
 """
 
@@ -95,11 +95,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        meta, nodes, sources = codec.from_dict(doc)
+        decoded = codec.decode(doc)
     except codec.DecodeError as exc:
         sys.stderr.write(f"[codebase-kg] invalid graph document: {exc}\n")
         return 1
 
+    meta, nodes = decoded.meta, decoded.nodes
     target = Path(args.out) if args.out else DEFAULT_OUT
     # Resolved from the *output* location rather than the CWD, so building into
     # another repo's knowledge/ still hashes that repo's source and not this one.
@@ -125,13 +126,15 @@ def main(argv: list[str] | None = None) -> int:
             nodes,
             dangling="drop" if args.allow_dangling else "error",
             source_root=base,
-            sources=sources,
+            sources=decoded.sources,
             rebaseline=args.rebaseline,
+            requirements=decoded.requirements,
+            known_issues=decoded.known_issues,
         )
     except writer.BuildError as exc:
         sys.stderr.write(
             f"[codebase-kg] refused to build: {exc}\n"
-            f"[codebase-kg] Nothing was written. Fix that node and run again.\n"
+            f"[codebase-kg] Nothing was written. Fix that {exc.row} and run again.\n"
         )
         return 1
     except OSError as exc:

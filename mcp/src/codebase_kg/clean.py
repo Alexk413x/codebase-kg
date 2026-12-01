@@ -19,9 +19,19 @@ prove is history and reports whatever it cannot fix so an agent rewrites it.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from .links import LinkError, dedupe, split_target
 from .schema import MAX_DESCRIPTION
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from .models import KnownIssue, Requirement, RequirementLink
+
+_REQUIREMENT_TEXT_COLUMNS = ("title", "requirement", "acceptance", "why", "gap")
+
+_ROW_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 # A tracker id: ACME-431, PROJ-1, ABC-1234. Two-plus uppercase alnum, a dash, digits.
 # The trailing `(?:/\d+)*` catches the range shorthand real graphs use —
@@ -66,23 +76,100 @@ _ORPHAN_PUNCT = re.compile(
 )
 
 
-def problems(text: str) -> list[str]:
+def problems(text: str, *, known_ids: Collection[str] = ()) -> list[str]:
     """Every contract violation in `text`, as human-readable reasons.
 
     Empty list == the description is acceptable. Reported verbatim by migration
-    and `kg_validate`.
+    and `kg_validate`. A ticket-shaped match inside a whole token equal to one of
+    `known_ids`, leading and trailing `.` and `-` ignored, is a cross-reference
+    (SCHEMA.md §14.2) and is not reported.
+    """
+    return _length_problems(text) + _content_problems(text, known_ids)
+
+
+def _length_problems(text: str) -> list[str]:
+    if len(text) > MAX_DESCRIPTION:
+        return [f"too long: {len(text)} chars (max {MAX_DESCRIPTION})"]
+    return []
+
+
+def _content_problems(text: str, known_ids: Collection[str]) -> list[str]:
+    issues: list[str] = []
+    for hits, label in (
+        (_ticket_refs(text, known_ids), "ticket refs (belongs in git/tracker)"),
+        (set(_DATE.findall(text)), "dates (belongs in git)"),
+        ({m.lower() for m in _HISTORY.findall(text)}, "change narrative (belongs in git)"),
+    ):
+        if hits:
+            issues.append(f"{label}: " + ", ".join(sorted(hits)))
+    return issues
+
+
+def _ticket_refs(text: str, known_ids: Collection[str]) -> set[str]:
+    known = set(known_ids)
+    # Only a whole token exempts a match: the `REQ-1` inside `APP-REQ-1` or
+    # `REQ-1.2` belongs to a different id. The strip drops the periods and dashes that
+    # punctuation leaves on either end of a token.
+    cross_refs = [
+        token.span()
+        for token in _ROW_ID.finditer(text)
+        if token.group() in known or token.group().strip(".-") in known
+    ]
+    return {
+        ticket.group()
+        for ticket in _TICKET.finditer(text)
+        if not any(start <= ticket.start() and ticket.end() <= end for start, end in cross_refs)
+    }
+
+
+def _column_problems(column: str, text: str, known_ids: Collection[str]) -> list[str]:
+    return [f"{column}: {reason}" for reason in _content_problems(text, known_ids)]
+
+
+def requirement_problems(req: Requirement, known_ids: Collection[str] = ()) -> list[str]:
+    """Every reason `req` could not be stored (SCHEMA.md §14.1, §14.2).
+
+    `known_ids` are the requirement ids of the same graph.
     """
     issues: list[str] = []
-    if len(text) > MAX_DESCRIPTION:
-        issues.append(f"too long: {len(text)} chars (max {MAX_DESCRIPTION})")
-    for rx, label in (
-        (_TICKET, "ticket refs (belongs in git/tracker)"),
-        (_DATE, "dates (belongs in git)"),
-        (_HISTORY, "change narrative (belongs in git)"),
-    ):
-        hits = sorted({m.lower() if rx is _HISTORY else m for m in rx.findall(text)})
-        if hits:
-            issues.append(f"{label}: " + ", ".join(hits))
+    if not req.title.strip():
+        issues.append("empty title")
+    issues += [f"title: {reason}" for reason in _length_problems(req.title)]
+    if not req.requirement.strip():
+        issues.append("empty requirement")
+    for column in _REQUIREMENT_TEXT_COLUMNS:
+        issues += _column_problems(column, getattr(req, column), known_ids)
+    for link in req.links:
+        issues += _requirement_link_problems(link)
+    return issues
+
+
+def _requirement_link_problems(link: RequirementLink) -> list[str]:
+    issues: list[str] = []
+    if link.node_id is not None and not link.node_id.strip():
+        issues.append("empty node_id")
+    if link.target is not None:
+        try:
+            split_target(link.target)
+        except LinkError as exc:
+            issues.append(str(exc))
+    if link.fingerprint is not None and not link.cleared_reason.strip():
+        issues.append("fingerprint without cleared_reason")
+    name = f"link kind={link.kind!r} node_id={link.node_id!r} target={link.target!r}"
+    return [f"{name}: {reason}" for reason in issues]
+
+
+def known_issue_problems(issue: KnownIssue, known_ids: Collection[str] = ()) -> list[str]:
+    """Every reason `issue` breaks the text contract or lacks a required value (§15).
+
+    `known_ids` are the requirement ids of the same graph.
+    """
+    issues: list[str] = []
+    if not issue.symptom.strip():
+        issues.append("empty symptom")
+    issues += _column_problems("symptom", issue.symptom, known_ids)
+    if issue.fingerprint is not None and not issue.checked_reason.strip():
+        issues.append("fingerprint without checked_reason")
     return issues
 
 

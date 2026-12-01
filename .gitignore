@@ -11,6 +11,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 build/
+!skills/build/
 dist/
 
 # Per-repo local config — never committed (the .example template IS committed)

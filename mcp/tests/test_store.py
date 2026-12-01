@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from codebase_kg.models import Anchor, Meta, Node
-from codebase_kg.store import CodeGraph, StoreError, tokenize
+from codebase_kg.store import CodeGraph, StoreError, fts_match, tokenize
 from codebase_kg.writer import build
 
 
@@ -311,6 +311,21 @@ def test_search_on_punctuation_only_query_is_empty_not_an_error(sample_db: Path)
     try:
         assert g.search_ids("   ***   ", 5) == []
         assert g.search_ids('" OR "', 5) == []
+    finally:
+        g.close()
+
+
+def test_fts_match_matches_long_tokens_as_prefixes_and_short_ones_exactly() -> None:
+    assert fts_match(["to", "token"]) == '"to" OR "token"*'
+
+
+def test_read_runs_a_callable_on_the_read_only_connection(sample_db: Path) -> None:
+    g = CodeGraph(sample_db)
+    try:
+        found = g.read(lambda conn: conn.execute("SELECT id FROM node ORDER BY id").fetchone())
+        assert found["id"] == g.all_nodes()[0].id
+        with pytest.raises(sqlite3.OperationalError):
+            g.read(lambda conn: conn.execute("DELETE FROM node"))
     finally:
         g.close()
 

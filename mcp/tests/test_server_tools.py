@@ -302,6 +302,6 @@ def test_kg_validate_reports_issue_counts(served: Path, capsys: pytest.CaptureFi
     out = cli(capsys, "kg_validate", limit=1)
     assert set(out["issue_counts"]) == {
         "anchor_issues", "counterpart_issues", "description_issues",
-        "external_link_issues", "reference_issues",
+        "external_link_issues", "reference_issues", "requirement_issues",
     }
     assert all(len(out[k]) <= 1 for k in out["issue_counts"])

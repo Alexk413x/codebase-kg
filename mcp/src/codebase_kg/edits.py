@@ -38,8 +38,18 @@ that kept one would make the next `/codebase-kg:refresh` fail.
 
 from .edit_core import Change, EditError, apply
 from .edit_delete import delete_node
+from .edit_known_issues import (
+    confirm_known_issue,
+    delete_known_issue,
+    upsert_known_issue,
+)
 from .edit_links import add_link, add_reference, remove_link, remove_reference
 from .edit_nodes import upsert_node
+from .edit_requirements import (
+    confirm_requirement,
+    delete_requirement,
+    upsert_requirement,
+)
 from .store import StoreError
 
 __all__ = [
@@ -49,8 +59,14 @@ __all__ = [
     "add_link",
     "add_reference",
     "apply",
+    "confirm_known_issue",
+    "confirm_requirement",
+    "delete_known_issue",
     "delete_node",
+    "delete_requirement",
     "remove_link",
     "remove_reference",
+    "upsert_known_issue",
     "upsert_node",
+    "upsert_requirement",
 ]

@@ -101,9 +101,9 @@ def _sql(path: Path, statement: str, args: tuple = ()) -> None:
 
 
 # --- the table ---------------------------------------------------------------
-def test_a_build_writes_the_table_and_stamps_v4(db: Path) -> None:
+def test_a_build_writes_the_table_and_stamps_the_current_version(db: Path) -> None:
     assert "reference" in _tables(db)
-    assert _meta_version(db) == SCHEMA_VERSION == 4
+    assert _meta_version(db) == SCHEMA_VERSION == 5
 
 
 @pytest.mark.parametrize(
@@ -162,7 +162,7 @@ def test_the_narrowing_rule() -> None:
 # --- round trip --------------------------------------------------------------
 def test_the_json_round_trip_preserves_references_in_order() -> None:
     meta = Meta(codebase="x", root="", generated="2026-09-20")
-    _, out, _ = codec.from_dict(codec.to_dict(meta, _nodes()))
+    out = codec.decode(codec.to_dict(meta, _nodes())).nodes
     assert out == _nodes()
     assert [r.url for r in out[0].references] == [DOCS, RFC, DOCS]
 
@@ -178,7 +178,8 @@ def test_the_store_returns_what_was_built(db: Path) -> None:
 
 
 def test_export_then_build_is_byte_identical_with_references(db: Path, tmp_path: Path) -> None:
-    meta, nodes, sources = codec.from_dict(_export(db))
+    decoded = codec.decode(_export(db))
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     assert any(n.references for n in nodes)
     rebuilt = tmp_path / "rebuilt.db"
     build(rebuilt, meta, nodes, sources=sources)
@@ -199,7 +200,7 @@ def test_a_node_with_no_references_is_unchanged(db: Path) -> None:
 def test_a_bad_reference_names_its_node() -> None:
     doc = {"nodes": [{"id": "a", "kind": "K", "references": [{"title": "no url"}]}]}
     with pytest.raises(codec.DecodeError, match="node 'a'.*no `url`"):
-        codec.from_dict(doc)
+        codec.decode(doc)
 
 
 # --- a v3 graph --------------------------------------------------------------
@@ -224,12 +225,13 @@ def test_a_v3_graph_still_opens_and_reads_as_no_references(v3_db: Path) -> None:
         g.close()
 
 
-def test_upgrade_migrates_v3_to_v4_and_loses_nothing(v3_db: Path, repo: Path) -> None:
+def test_upgrade_migrates_v3_to_current_and_loses_nothing(v3_db: Path, repo: Path) -> None:
     before = _export(v3_db)
     assert upgrade.main([str(v3_db), "--source-root", str(repo)]) == 0
 
-    assert _meta_version(v3_db) == 4
-    assert "reference" in _tables(v3_db)
+    assert _meta_version(v3_db) == SCHEMA_VERSION
+    assert {"reference", "requirement", "requirement_link", "requirement_fts",
+            "known_issue"} <= _tables(v3_db)
     after = _export(v3_db)
     assert after == before
     feed = next(n for n in after["nodes"] if n["id"] == "feed")
@@ -245,7 +247,8 @@ def test_the_migrated_graph_is_what_a_fresh_build_would_be(
     v3_db: Path, repo: Path, tmp_path: Path
 ) -> None:
     upgrade.main([str(v3_db), "--source-root", str(repo)])
-    meta, nodes, sources = codec.from_dict(_export(v3_db))
+    decoded = codec.decode(_export(v3_db))
+    meta, nodes, sources = decoded.meta, decoded.nodes, decoded.sources
     fresh = tmp_path / "fresh.db"
     build(fresh, meta, nodes, sources=sources)
     assert fresh.read_bytes() == v3_db.read_bytes()

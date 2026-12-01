@@ -21,6 +21,8 @@
 - §11 Migrating from `KNOWLEDGE_GRAPH.md`
 - §12 `external_link` — pointers into another graph
 - §13 `reference` — the documentation a node depends on
+- §14 `requirement` — what the code must do, and the code that does it
+- §15 `known_issue` — a defect the code has today
 
 ## 0. What a code graph is (and is not)
 
@@ -30,8 +32,11 @@ An agent reads the graph to **orient and find code without re-deriving the map e
 
 The graph is a **tool that reflects current code state to reduce search cost. Nothing more.**
 
-- **Descriptive, not prescriptive.** It records what the code *is*. It does not assign work,
-  prioritize, or track tickets.
+- **Descriptive, with one prescriptive layer.** Nodes record what the code *is*. The
+  `requirement` table (§14) records what the code *must do* and links each requirement to the
+  code that does it and the tests that prove it. The graph still does not assign work,
+  prioritize, or track tickets. Requirements and known issues (§15) are optional: a graph with
+  none is complete.
 - **Source-derived, not history-derived.** Every claim traces to code as it stands. Tickets, dates
   and "what changed" belong to git and the tracker; a node that carries them is carrying a copy that
   will go stale. §5.1 makes this a rule the store enforces.
@@ -90,7 +95,7 @@ Config and provenance, as key/value rows. The MCP server and the hooks read it.
 
 | key | required | meaning |
 |---|---|---|
-| `schema_version` | ✅ | Set by the writer (`4`). A reader refuses a version outside the range it speaks rather than guessing. v3 is still readable (§13). |
+| `schema_version` | ✅ | Set by the writer (`5`). A reader refuses a version outside the range it speaks rather than guessing. v3 and v4 are still readable (§13, §14). |
 | `codebase` | ✅ | Short name — `android`, `ios`, `web`, `backend`. Used in `<codebase>-only` parity flags. |
 | `root` | ✅ | The code root this graph describes, **repo-relative** (e.g. `app/src/main`). Anchor paths are relative to it. |
 | `generated` | ✅ | `YYYY-MM-DD` the artifact was last built. **Provenance, not a contract** — nothing gates on it (§7). |
@@ -98,6 +103,7 @@ Config and provenance, as key/value rows. The MCP server and the hooks read it.
 | `language` | ⬜ | Hint for symbol tooling only. Grep always works; ctags/LSP are opportunistic. |
 | `covers` | ⬜ | Globs, one per line, of files a node is expected to exist for. **Declare this** — §3.1. |
 | `exempt` | ⬜ | Globs, one per line, subtracted from `covers`: in scope, deliberately unmapped. |
+| `peers` | ⬜ | Paths, one per line, of other graphs whose requirements may link to this graph's nodes (§14.6). Relative to the `knowledge/` directory. |
 
 `root` must be repo-relative: the graph is committed and shared, so an absolute `root` is per-clone
 and won't match anywhere else.
@@ -323,14 +329,17 @@ An agent cannot edit SQLite, so for a long time every change went through
 restructuring, a whole refresh's change set — where reviewing the diff before applying it is the
 point, and where a rebuild's byte-identical no-op proves the diff is real.
 
-It was never right for "fix one description". For that there are six **write tools**:
+It was never right for "fix one description". For that there are the **write tools**:
 
 | tool | does |
 |---|---|
 | `kg_upsert_node(nodes)` | creates or updates node(s); only the keys supplied change |
-| `kg_delete_node(ids, dry_run, cascade_inbound)` | previews the cascade, then deletes |
+| `kg_delete_node(ids, dry_run, cascade_inbound)` | previews the cascade, then deletes. Requirement links in peer graphs that name the node do not block the delete. The preview and the result list them as `peer_requirement_links`, and they turn `broken` in the peer. |
 | `kg_add_link` / `kg_remove_link` | one `external_link` row (§12) |
 | `kg_add_reference` / `kg_remove_reference` | one `reference` row (§13) |
+| `kg_upsert_requirement` / `kg_delete_requirement` | requirement rows and their links (§14) |
+| `kg_confirm_requirement` | re-fingerprints a requirement's links, with a reason (§14.4) |
+| `kg_upsert_known_issue` / `kg_delete_known_issue` / `kg_confirm_known_issue` | `known_issue` rows (§15) |
 
 `kg_upsert_node` refuses a key it does not know, at the node level and inside an anchor, link or
 reference object. The error suggests the closest accepted key ("did you mean …?") and says nothing was
@@ -450,8 +459,9 @@ CREATE TABLE external_link (
 CREATE INDEX external_link_target ON external_link(target);
 ```
 
-- `target` is `<db-file>#<node-id>`. The writer stores it with forward slashes and strips a leading
-  `knowledge/`.
+- `target` is `<db-file>#<node-id>`. The writer stores it with forward slashes, strips a leading
+  `knowledge/`, and collapses `./` segments and doubled slashes in `<db-file>`, as for an anchor
+  path (§6.1). A leading `..` stays.
 - `<db-file>` is relative to the `knowledge/` directory that holds the graph. It may not be absolute
   (a leading slash, a drive letter or a UNC path). An absolute path breaks on the next clone. A
   relative path may use `..` to reach a sibling checkout, as in `../../other-repo/knowledge/code_graph.db`.
@@ -544,3 +554,275 @@ tool, which creates the table and moves the stamp in place.
 Tools: `kg_node` returns `references`; `kg_find_by_reference(query, kind)` is the reverse lookup, by
 URL or title substring; `kg_add_reference` / `kg_remove_reference` write one row;
 `kg_upsert_node` replaces a node's whole list.
+
+## 14. `requirement` — what the code must do, and the code that does it
+
+A requirement states what the code must do and how to prove it. Each requirement is one row,
+with its full text, so an agent reads it through the same tools it uses for code. Links tie
+each requirement to the nodes that implement it and the nodes that test it. A fingerprint on
+each link records what that code looked like when someone last confirmed the requirement
+holds. When the code changes, the link reports as **suspect** until someone confirms it again.
+
+Requirements are optional and never gate a build, a tool, a commit, or a push. A graph with no
+requirements is complete. Agents are encouraged to add them as they work on a codebase: link
+code to an existing requirement when one covers it, and write a new one when none does.
+
+### 14.1 Tables
+
+```sql
+CREATE TABLE requirement (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    requirement TEXT NOT NULL,
+    acceptance  TEXT NOT NULL DEFAULT '',
+    why         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'planned',
+    gap         TEXT NOT NULL DEFAULT '',
+    origin      TEXT NOT NULL,
+    section     TEXT NOT NULL DEFAULT '',
+    CHECK (id <> '' AND id NOT GLOB '*[^A-Za-z0-9_.-]*'),
+    CHECK (title <> '' AND length(title) <= 240),
+    CHECK (requirement <> ''),
+    CHECK (status IN ('planned', 'partial', 'done')),
+    CHECK (gap = '' OR status <> 'done'),
+    CHECK (origin IN ('stated', 'inferred'))
+) WITHOUT ROWID;
+
+CREATE TABLE requirement_link (
+    req_id         TEXT NOT NULL REFERENCES requirement(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL,
+    node_id        TEXT REFERENCES node(id) ON DELETE RESTRICT,
+    target         TEXT,
+    fingerprint    TEXT,
+    cleared_reason TEXT NOT NULL DEFAULT '',
+    CHECK (kind IN ('implemented-by', 'tested-by')),
+    CHECK ((node_id IS NULL) <> (target IS NULL)),
+    CHECK (target IS NULL OR instr(target, '#') > 1),
+    CHECK (fingerprint IS NULL
+           OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+    CHECK (fingerprint IS NULL OR cleared_reason <> '')
+);
+CREATE UNIQUE INDEX requirement_link_key
+    ON requirement_link(req_id, kind, coalesce(node_id, target));
+CREATE INDEX requirement_link_node ON requirement_link(node_id);
+CREATE INDEX requirement_link_target ON requirement_link(target);
+
+CREATE VIRTUAL TABLE requirement_fts USING fts5(
+    req_id UNINDEXED,
+    text,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
+);
+```
+
+| column | meaning |
+|---|---|
+| `id` | The requirement's handle, such as `RULE-66`. Letters, digits, `_`, `.` and `-`. |
+| `title` | One line naming the rule, 240 characters or fewer. |
+| `requirement` | What must hold. Required. |
+| `acceptance` | How to prove it holds: the tests or the observable result. Strongly encouraged. |
+| `why` | Optional. What breaks if someone bends the rule. Not who decided it or when: git has that. |
+| `status` | `planned`, `partial` or `done`: how much of the requirement the code meets. |
+| `gap` | What is still missing. Allowed only when `status` is not `done`. |
+| `origin` | `stated`: a person stated the requirement. `inferred`: an agent derived it from code, so it describes current behaviour until a person confirms it. |
+| `section` | Free-text grouping, as on `node`. Display only. |
+
+A link names its node one of two ways. `node_id` names a node in this graph and is a foreign
+key, so a link to a missing local node cannot be written, and deleting a node that a
+requirement links to is blocked, as `edge.dst` is (§6.2). `target` names a node in another
+graph as `<db-file>#<node-id>`, with the path rules of `external_link` (§12).
+
+`requirement_fts` indexes each requirement's id, title, requirement and acceptance text. The
+writer builds it, as it builds `node_fts` (§6.4).
+
+### 14.2 The text contract
+
+The cleaner (§5.1) runs on `title`, `requirement`, `acceptance`, `why` and `gap`. It refuses
+dates and change narrative in every column. It refuses ticket ids too, with one exception: a
+token that equals the id of a requirement in the same graph is a cross-reference, not a
+ticket. The match ignores `.` and `-` at either end of the token, so `RULE-66.` and
+`...RULE-66` cite `RULE-66`. `id` is not scanned.
+
+### 14.3 Fingerprints and link states
+
+A link's fingerprint is a SHA-256 over two inputs:
+
+1. The requirement's normative text: `requirement` and `acceptance`. `title`, `why`, `gap`,
+   `status` and `section` are left out, so rewording an explanation does not make every link
+   suspect.
+2. The digest of each file the linked node anchors, sorted by path. The digest is the one
+   `staleness.py` computes (§6.3), CRLF folding included. No caller computes it another way.
+   A node that anchors no files adds no digests, so its link fingerprints the text alone. This
+   holds for an entity of a peer graph that is not a code graph, such as a screen.
+
+The exact byte layout lives in one function in `staleness.py`, beside the file digest. Each
+link has one state:
+
+| state | meaning | counts against `ok` |
+|---|---|---|
+| `confirmed` | The stored fingerprint equals the current one. | no |
+| `suspect` | The fingerprint differs: the code or the requirement text changed since confirmation. | no |
+| `unconfirmed` | No fingerprint: nobody has confirmed this link yet. A link with no fingerprint is `unconfirmed` whether or not its peer graph is in reach. | no |
+| `unverifiable` | The link has a fingerprint, but the peer graph or a source file is not in reach, so no current fingerprint exists to compare. | no |
+| `broken` | A `target` whose peer exists but has no such node, or a malformed `target`. | **yes** |
+
+A requirement's state is the worst state among its links, in the order `broken`, `suspect`,
+`unconfirmed`, `unverifiable`, `confirmed`. A requirement with no links is `unlinked`.
+
+Editing `requirement` or `acceptance` changes input 1, so every link of that requirement turns
+suspect. That is intended: changed rule text needs the code checked against it again.
+
+### 14.4 Confirming
+
+`kg_confirm_requirement(id, reason, links=None)` computes the current fingerprint of each
+named link, or of every link when `links` is omitted, and stores it with `reason`. `reason`
+is required and names the evidence: the test run or the code read. Any agent may confirm.
+The tool returns each link's state before and after.
+
+Nothing else writes a fingerprint. A build, an export → build round trip and an upsert all
+keep the stored fingerprints as they are, for the same reason a rebuild keeps file baselines
+(§6.3): a fingerprint claims that someone re-checked the requirement, and only a confirm makes
+that claim.
+
+### 14.5 Overlap
+
+Two checks find requirements or code that do the same job. Both give the same result every
+run and make no network calls.
+
+- **Similar requirements.** Similarity is the Jaccard index of the two requirements' token
+  sets, taken from `title` and `requirement` after lowercasing and removing stop words. On a
+  write, `kg_upsert_requirement` returns the five nearest existing requirements, found
+  through `requirement_fts` and ranked by that index. The write goes ahead either way; the
+  agent decides whether to link to an existing requirement or keep the new one.
+- **Duplicate implementations.** Two local nodes that are both `implemented-by` links of one
+  requirement, with no edge between them in either direction, may be two pieces of code
+  delivering the same outcome.
+
+`kg_overlaps(threshold=0.4)` lists both: requirement pairs at or above the threshold, and
+duplicate-implementation pairs.
+
+### 14.6 Requirements in another graph
+
+A requirement can live in one repo while its code lives in another. Its link then uses
+`target`. To answer "which requirements does this node serve", a graph reads the
+`requirement_link` rows of its peers, opened read-only. The peers are the paths in
+`meta.peers`. When that key is absent, they are the graphs that this graph's
+`external_link` targets name. A peer that is absent or unreadable is skipped with a warning,
+as in §12.
+
+### 14.7 Tools
+
+| tool | does |
+|---|---|
+| `kg_requirement(id)` | The row, each link with its state and the linked node's description, and the nearest similar requirements |
+| `kg_requirements_for(node_or_path)` | The requirements that a node, or the nodes anchoring a file, serve, from this graph and its peers |
+| `kg_overlaps(threshold)` | §14.5 |
+| `kg_upsert_requirement(requirements)` | Creates or updates rows. Only the keys supplied change. `links`, when supplied, replaces the list; a link kept unchanged keeps its fingerprint. Returns the similar requirements. |
+| `kg_delete_requirement(ids, dry_run)` | Previews, then deletes rows and their links. The preview lists, as `cited_by`, the requirements and known issues whose text cites a deleted id. The delete is refused while any remains, because the citation would become a ticket ref. |
+| `kg_confirm_requirement(id, reason, links)` | §14.4 |
+
+The read tools gain these fields:
+
+- `kg_node` returns `requirements`: the requirements the node serves, with link kind and
+  state.
+- `kg_search` returns a `requirements` list beside its node results, from `requirement_fts`.
+- `kg_stats` returns `requirements`: counts by status, origin and link state; the number of
+  nodes that serve a requirement; and the number of nodes whose files changed since the
+  graph was built and that serve none.
+- `kg_validate` returns `requirement_issues`. Each issue has a `severity`. A `broken` link is an
+  `error` and counts against `ok`; every other state is a `warning`, which is advice.
+
+### 14.8 Hooks
+
+The hooks report and never block on requirements:
+
+- **SessionStart** adds one line when the graph has suspect links:
+  `N requirement links are suspect; kg_requirement shows them`.
+- **The commit-time check** lists the requirements whose linked nodes anchor a staged file.
+- **pre-push** prints the suspect count. The push gate (§0) stays on drifted mapped files only.
+
+The hooks count only links whose node is in this graph (`node_id` links) and never open a peer
+graph. `kg_requirement` and `kg_stats` also report `target` links.
+
+### 14.9 Authoring JSON
+
+The export carries a top-level `requirements` array:
+
+```json
+"requirements": [
+  {"id": "RULE-66", "title": "Recovery keeps the app's data in every path",
+   "requirement": "A run or replay that has lost its place returns by Back, ...",
+   "acceptance": "test_pathreplay.py::test_a_relaunch_keeps_the_apps_data_...",
+   "why": "", "status": "partial", "gap": "...", "origin": "stated",
+   "section": "Recovery",
+   "links": [
+     {"kind": "implemented-by", "node": "replay_recover",
+      "fingerprint": null, "cleared_reason": ""},
+     {"kind": "tested-by",
+      "target": "../../cartographer/knowledge/code_graph.db#tests_pathreplay"}
+   ]}
+]
+```
+
+A link carries `node` or `target`, never both. `fingerprint` and `cleared_reason` round-trip
+unchanged.
+
+### 14.10 Schema v5
+
+These tables move `schema_version` from 4 to 5, for the reason §13 gives: a v4 server cannot
+see the rows, so its next export → build would drop them. A v5 server refuses nothing older. A
+v3 or v4 graph has no `requirement` table, the reader probes for it, and the graph opens and
+behaves as it did. A graph becomes v5 through `kg_cli.py upgrade`, any export → build, or the
+first requirement or known issue written with a write tool.
+
+## 15. `known_issue` — a defect the code has today
+
+A known issue records a defect or limitation that the code has today, anchored to the node
+where it lives. It tells the next agent not to rediscover the defect and not to build on the
+broken behaviour. Delete the row when the fix lands.
+
+```sql
+CREATE TABLE known_issue (
+    id          TEXT PRIMARY KEY,
+    node_id     TEXT NOT NULL REFERENCES node(id) ON DELETE RESTRICT,
+    symptom     TEXT NOT NULL,
+    workaround  TEXT NOT NULL DEFAULT '',
+    url         TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT,
+    checked_reason TEXT NOT NULL DEFAULT '',
+    CHECK (id <> '' AND id NOT GLOB '*[^A-Za-z0-9_.-]*'),
+    CHECK (symptom <> ''),
+    CHECK (fingerprint IS NULL
+           OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+    CHECK (fingerprint IS NULL OR checked_reason <> '')
+) WITHOUT ROWID;
+CREATE INDEX known_issue_node ON known_issue(node_id);
+```
+
+| column | meaning |
+|---|---|
+| `symptom` | What goes wrong, observably. The cleaner (§5.1) runs on it. |
+| `workaround` | Optional. How callers avoid the defect today. |
+| `url` | Optional. The issue in a tracker. The only place a ticket appears. It is not fetched. |
+| `fingerprint` | The digests of the node's anchored files when someone last checked that the defect still exists, computed as in §14.3 input 2. |
+
+`ON DELETE RESTRICT` blocks deleting a node that carries a known issue. Delete or move the issue
+in the same change.
+
+A known issue reports one of four states:
+
+| state | meaning |
+|---|---|
+| `unchecked` | No fingerprint yet: nobody has confirmed that the defect exists. |
+| `checked` | The stored fingerprint equals the current one. |
+| `recheck` | The node's files changed since the fingerprint: the change may have fixed the defect. |
+| `unverifiable` | The issue has a fingerprint, but its node or one of the node's source files is not in reach. |
+
+`kg_confirm_known_issue(id, reason)` records that the defect still exists. Moving an issue to
+another node clears its fingerprint and `checked_reason`, so it reads `unchecked` there. A fixed
+defect is deleted with `kg_delete_known_issue`. No known-issue state counts against `ok`.
+
+Tools: `kg_node` and `kg_find_by_path` return `known_issues`; `kg_known_issues(node_or_path)`
+lists them; `kg_stats` counts them by state; `kg_upsert_known_issue`, `kg_delete_known_issue`
+and `kg_confirm_known_issue` write them. The authoring JSON carries a top-level
+`known_issues` array with the columns above, keyed by `node`.

@@ -1,4 +1,4 @@
-"""The tool definitions: thirteen fastmcp registrations, the source of `catalog.json`.
+"""The tool definitions: twenty-three fastmcp registrations, the source of `catalog.json`.
 
 Nothing at runtime imports this module. The shared server (`daemon.py`) serves
 the catalog generated from these registrations by `mcp/scripts/gen_catalog.py`,
@@ -62,8 +62,9 @@ mcp: FastMCP[Any] = FastMCP("codebase-kg", instructions=INSTRUCTIONS)
 _QUERY: dict[str, Any] = {"readOnlyHint": True, "openWorldHint": False}
 _WRITE: dict[str, Any] = {"readOnlyHint": False, "openWorldHint": False}
 _DESTRUCTIVE: dict[str, Any] = {**_WRITE, "destructiveHint": True}
+_UPDATE: dict[str, Any] = {**_WRITE, "destructiveHint": False}
 # A repeat of the same call changes nothing, so a client may send it again after a dropped connection.
-_REPEATABLE: dict[str, Any] = {**_WRITE, "destructiveHint": False, "idempotentHint": True}
+_REPEATABLE: dict[str, Any] = {**_UPDATE, "idempotentHint": True}
 # The search gate denies a text search until a graph query runs, so the entry point must not sit
 # behind a client's tool search.
 _ALWAYS_LOADED: dict[str, Any] = {"anthropic/alwaysLoad": True}
@@ -148,8 +149,11 @@ def kg_search(
     ],
 ) -> dict[str, Any]:
     """Full-text search for nodes by concept when you have no node id; the usual
-    entry point. Up to 10 ranked results with `path#Symbol` anchors. CamelCase
-    names match in split form."""
+    entry point. Up to 10 ranked results with `path#Symbol` anchors, and the
+    matching `requirements`. A higher `score` ranks first. A requirement's `score`
+    is its FTS5 bm25 rank, negated and kept to 6 significant figures; it compares
+    only within this graph, and a value near zero on a small graph is still a match.
+    CamelCase names match in split form."""
     return _read("kg_search", {"query": query, "kind": kind})
 
 
@@ -158,8 +162,9 @@ def kg_node(
     id: Annotated[str, Field(description="Node id.")],
 ) -> dict[str, Any]:
     """Fetch one node by id, with anchors, description, edges, inbound edges,
-    links and references. An unknown id returns `found: false` and `did_you_mean`.
-    No source text or neighbour details (use `kg_neighborhood`)."""
+    links, references, the requirements it serves and its known issues. An
+    unknown id returns `found: false` and `did_you_mean`. No source text or
+    neighbour details (use `kg_neighborhood`)."""
     return _read("kg_node", {"id": id})
 
 
@@ -203,8 +208,9 @@ def kg_find_by_path(
     limit: Limit = _tools.DEFAULT_LIMIT,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """Which node(s) own a source file, and what they connect to. Use when you
-    have a file and want its place in the map."""
+    """Which node(s) own a source file, what they connect to, their known issues
+    and the requirements they serve. Use when you have a file and want its place
+    in the map."""
     return _read("kg_find_by_path", {"path": path, "limit": limit, "offset": offset})
 
 
@@ -238,6 +244,49 @@ def kg_find_by_reference(
     or spec changes and you need every place the code relies on it. Each hit has
     the `path` / `symbol` it narrows to, if any."""
     return _read("kg_find_by_reference", {"query": query, "kind": kind, "limit": limit, "offset": offset})
+
+
+@mcp.tool(title="Get a requirement", annotations=_QUERY)
+def kg_requirement(
+    id: Annotated[str, Field(description="Requirement id.")],
+) -> dict[str, Any]:
+    """One requirement with its state, each link with its state and the linked
+    node's description, and the nearest similar requirements. An unknown id
+    returns `found: false`."""
+    return _read("kg_requirement", {"id": id})
+
+
+@mcp.tool(title="Find the requirements behind code", annotations=_QUERY)
+def kg_requirements_for(
+    node_or_path: Annotated[str, Field(description="A node id, or a file path as in `kg_find_by_path`.")],
+) -> dict[str, Any]:
+    """The requirements that a node, or the nodes anchoring a file, serve, from
+    this graph and its peer graphs. Use before changing code."""
+    return _read("kg_requirements_for", {"node_or_path": node_or_path})
+
+
+@mcp.tool(title="Find overlapping requirements and code", annotations=_QUERY)
+def kg_overlaps(
+    threshold: Annotated[
+        float,
+        Field(description="Lowest similarity to report for a requirement pair, 0 to 1."),
+    ] = 0.4,
+) -> dict[str, Any]:
+    """Requirements that read alike, and pairs of nodes with no edge between them
+    that both implement one requirement."""
+    return _read("kg_overlaps", {"threshold": threshold})
+
+
+@mcp.tool(title="List known issues", annotations=_QUERY)
+def kg_known_issues(
+    node_or_path: Annotated[
+        str | None,
+        Field(default=None, description="A node id or file path. Omit to list all."),
+    ],
+) -> dict[str, Any]:
+    """The defects recorded against the code, each with its state. `recheck`
+    means the node's files changed since the issue was confirmed."""
+    return _read("kg_known_issues", {"node_or_path": node_or_path})
 
 
 @with_config(ConfigDict(extra="forbid"))
@@ -325,7 +374,9 @@ def kg_delete_node(
 ) -> dict[str, Any] | ToolResult:
     """Delete nodes; previews unless `dry_run=false`. A node's anchors, outbound
     edges and external links go with it. Edges from other nodes into it block the
-    delete unless `cascade_inbound=true`. Rejected whole if it would break the graph."""
+    delete unless `cascade_inbound=true`. Requirement links from peer graphs do not
+    block the delete; the preview and the result list them, and they turn broken in
+    the peer. Rejected whole if it would break the graph."""
     return _write(_edits.delete_node, ids, dry_run=dry_run, cascade_inbound=cascade_inbound)
 
 
@@ -403,3 +454,123 @@ def kg_remove_reference(
     a link to a node in another graph (`kg_remove_link`). Returns the change, not
     the node."""
     return _write(_edits.remove_reference, node_id, url, path, symbol)
+
+
+@with_config(ConfigDict(extra="forbid"))
+class RequirementLinkSpec(TypedDict, total=False):
+    kind: Required[Annotated[str, Field(description="`implemented-by` or `tested-by`.")]]
+    node: Annotated[str, Field(description="A node of this graph. Give `node` or `target`.")]
+    target: Annotated[str, Field(description="`<peer-db>#<node>`, relative to `knowledge/`.")]
+
+
+# As on `NodePatch`: the edit layer checks the values and refuses an unknown key with a hint.
+@with_config(ConfigDict(extra="allow", json_schema_extra={"additionalProperties": False}))
+class RequirementSpec(TypedDict, total=False):
+    id: Required[
+        Annotated[
+            SkipValidation[str],
+            Field(description="A new requirement also needs `title`, `requirement` and `origin`."),
+        ]
+    ]
+    title: SkipValidation[str]
+    requirement: Annotated[SkipValidation[str], Field(description="What must hold.")]
+    acceptance: Annotated[SkipValidation[str | None], Field(description="How to prove it holds.")]
+    why: SkipValidation[str | None]
+    status: Annotated[
+        SkipValidation[str | None], Field(description="`planned`, `partial` or `done`.")
+    ]
+    gap: Annotated[
+        SkipValidation[str | None],
+        Field(description="What is missing; only when `status` is not `done`."),
+    ]
+    origin: Annotated[SkipValidation[str], Field(description="`stated` or `inferred`.")]
+    section: SkipValidation[str | None]
+    links: SkipValidation[list[RequirementLinkSpec]]
+
+
+@with_config(ConfigDict(extra="allow", json_schema_extra={"additionalProperties": False}))
+class KnownIssueSpec(TypedDict, total=False):
+    id: Required[
+        Annotated[
+            SkipValidation[str],
+            Field(description="A new issue also needs `node` and `symptom`."),
+        ]
+    ]
+    node: Annotated[SkipValidation[str], Field(description="The node that has the defect.")]
+    symptom: Annotated[SkipValidation[str], Field(description="What goes wrong, observably.")]
+    workaround: SkipValidation[str | None]
+    url: Annotated[SkipValidation[str | None], Field(description="The issue in a tracker.")]
+
+
+@mcp.tool(title="Create or update requirements", annotations=_REPEATABLE, output_schema=_OBJECT)
+def kg_upsert_requirement(
+    requirements: Annotated[list[RequirementSpec], Field(description="One object per requirement.")],
+) -> dict[str, Any] | ToolResult:
+    """Atomic: if any requirement is rejected nothing is written. Only supplied
+    keys change; `null` resets an optional one. `links` replaces the whole list,
+    and a link kept unchanged keeps its fingerprint. Confirms nothing
+    (`kg_confirm_requirement`). Returns each row changed and the `similar`
+    requirements: link to one that covers the rule instead of keeping a second
+    one."""
+    return _write(_edits.upsert_requirement, requirements)
+
+
+@mcp.tool(title="Delete requirements", annotations=_DESTRUCTIVE, output_schema=_OBJECT)
+def kg_delete_requirement(
+    ids: Annotated[list[str], Field(description="Requirement ids.")],
+    dry_run: Annotated[
+        bool, Field(description="True previews and writes nothing; pass false to apply.")
+    ] = True,
+) -> dict[str, Any] | ToolResult:
+    """Delete requirements and their links; previews unless `dry_run=false`. The
+    linked nodes stay. The preview lists the requirements and known issues whose text
+    cites a deleted id (`cited_by`); the delete is refused until that text changes."""
+    return _write(_edits.delete_requirement, ids, dry_run=dry_run)
+
+
+@mcp.tool(title="Confirm a requirement holds", annotations=_UPDATE, output_schema=_OBJECT)
+def kg_confirm_requirement(
+    id: Annotated[str, Field(description="Requirement id.")],
+    reason: Annotated[str, Field(description="The evidence: the test run or the code read.")],
+    links: Annotated[
+        list[str] | None,
+        Field(default=None, description="Linked node ids or targets. Omit to confirm every link."),
+    ],
+) -> dict[str, Any] | ToolResult:
+    """Record that the linked code meets the requirement, after checking it: stores
+    a fingerprint of the rule text and the files on each link. A link reads
+    `suspect` once either changes. Returns each link's state before and after."""
+    return _write(_edits.confirm_requirement, id, reason, links)
+
+
+@mcp.tool(title="Create or update known issues", annotations=_REPEATABLE, output_schema=_OBJECT)
+def kg_upsert_known_issue(
+    known_issues: Annotated[list[KnownIssueSpec], Field(description="One object per issue.")],
+) -> dict[str, Any] | ToolResult:
+    """Record a defect the code has today on the node where it lives. Atomic. Only
+    supplied keys change; `null` clears `workaround` and `url`. Moving an issue to
+    another node clears its confirmation. Confirms nothing (`kg_confirm_known_issue`).
+    Returns each row changed, before and after."""
+    return _write(_edits.upsert_known_issue, known_issues)
+
+
+@mcp.tool(title="Delete known issues", annotations=_DESTRUCTIVE, output_schema=_OBJECT)
+def kg_delete_known_issue(
+    ids: Annotated[list[str], Field(description="Known issue ids.")],
+    dry_run: Annotated[
+        bool, Field(description="True previews and writes nothing; pass false to apply.")
+    ] = True,
+) -> dict[str, Any] | ToolResult:
+    """Delete known issues, for example once a defect is fixed; previews unless
+    `dry_run=false`."""
+    return _write(_edits.delete_known_issue, ids, dry_run=dry_run)
+
+
+@mcp.tool(title="Confirm a known issue still exists", annotations=_UPDATE, output_schema=_OBJECT)
+def kg_confirm_known_issue(
+    id: Annotated[str, Field(description="Known issue id.")],
+    reason: Annotated[str, Field(description="The evidence that the defect still exists.")],
+) -> dict[str, Any] | ToolResult:
+    """Record that a defect still exists, after checking it: stores a fingerprint
+    of the node's files, which clears `recheck`."""
+    return _write(_edits.confirm_known_issue, id, reason)

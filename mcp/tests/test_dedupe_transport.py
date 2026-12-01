@@ -8,10 +8,12 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +22,17 @@ from codebase_kg import (
     classic,
     control,
     core,
+    edits,
     http_transport,
     resolve,
     shim,
     tcp_transport,
     worker,
+    writer,
 )
+from codebase_kg.edit_core import EditError
+from codebase_kg.models import Anchor, Meta, Node
+from codebase_kg.store import StoreError
 
 ROOT = Path(__file__).resolve().parents[2]
 LOADER = ROOT / "hooks" / "_shim_loader.py"
@@ -366,8 +373,152 @@ def test_the_write_tools_are_the_keys_of_the_dispatch_table() -> None:
     assert worker.WRITE_TOOLS == {
         "kg_upsert_node", "kg_delete_node", "kg_add_link", "kg_remove_link",
         "kg_add_reference", "kg_remove_reference",
+        "kg_upsert_requirement", "kg_delete_requirement", "kg_confirm_requirement",
+        "kg_upsert_known_issue", "kg_delete_known_issue", "kg_confirm_known_issue",
     }
     assert not hasattr(worker, "_writes")
+
+
+REQUIREMENT = {
+    "id": "RULE-1", "title": "Totals stay exact", "requirement": "The total equals the sum of the inputs.",
+    "origin": "stated", "links": [{"kind": "implemented-by", "node": "a"}],
+}
+KNOWN_ISSUE = {"id": "BUG-1", "node": "a", "symptom": "The total drops the last input."}
+
+
+@pytest.fixture
+def graph(tmp_path: Path) -> Path:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "a.py").write_text("# a\n", encoding="utf-8")
+    path = tmp_path / "knowledge" / "code_graph.db"
+    writer.build(
+        path,
+        Meta(codebase="test", root="src", generated="2026-08-05"),
+        [Node(id="a", kind="module", description="Adds inputs.", anchors=[Anchor("a.py")])],
+        source_root=source,
+    )
+    return path
+
+
+def _call(graph: Path, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    return worker.run({"tool": tool, "args": args, "graph": str(graph)})
+
+
+def _count(graph: Path, table: str) -> int:
+    with closing(sqlite3.connect(graph)) as conn:
+        return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+DISPATCH = [
+    ("kg_upsert_requirement", "upsert_requirement", {"requirements": [REQUIREMENT]},
+     ([REQUIREMENT],), {}),
+    ("kg_delete_requirement", "delete_requirement", {"ids": ["RULE-1"]},
+     (["RULE-1"],), {"dry_run": True}),
+    ("kg_delete_requirement", "delete_requirement", {"ids": ["RULE-1"], "dry_run": False},
+     (["RULE-1"],), {"dry_run": False}),
+    ("kg_confirm_requirement", "confirm_requirement", {"id": "RULE-1", "reason": "read it"},
+     ("RULE-1", "read it", None), {}),
+    ("kg_confirm_requirement", "confirm_requirement", {"id": "RULE-1", "reason": "read it", "links": ["a"]},
+     ("RULE-1", "read it", ["a"]), {}),
+    ("kg_upsert_known_issue", "upsert_known_issue", {"known_issues": [KNOWN_ISSUE]},
+     ([KNOWN_ISSUE],), {}),
+    ("kg_delete_known_issue", "delete_known_issue", {"ids": ["BUG-1"]},
+     (["BUG-1"],), {"dry_run": True}),
+    ("kg_delete_known_issue", "delete_known_issue", {"ids": ["BUG-1"], "dry_run": False},
+     (["BUG-1"],), {"dry_run": False}),
+    ("kg_confirm_known_issue", "confirm_known_issue", {"id": "BUG-1", "reason": "read it"},
+     ("BUG-1", "read it"), {}),
+]
+
+
+@pytest.mark.parametrize(("tool", "function", "args", "positional", "named"), DISPATCH)
+def test_a_requirement_write_reaches_its_edit_function(
+    graph: Path, monkeypatch: pytest.MonkeyPatch, tool: str, function: str, args: dict[str, Any],
+    positional: tuple[Any, ...], named: dict[str, Any],
+) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def record(*a: Any, **k: Any) -> dict[str, Any]:
+        calls.append((a, k))
+        return {"ok": True}
+
+    monkeypatch.setattr(edits, function, record)
+    assert _call(graph, tool, args) == {"ok": True, "result": {"ok": True}}
+    assert calls == [((graph, *positional), named)]
+
+
+REQUIREMENT_WRITES = [(tool, function, args) for tool, function, args, _, _ in DISPATCH]
+
+
+@pytest.mark.parametrize("error", [EditError, StoreError, FileNotFoundError])
+@pytest.mark.parametrize(("tool", "function", "args"), REQUIREMENT_WRITES)
+def test_a_refused_requirement_write_is_answered_as_data(
+    graph: Path, monkeypatch: pytest.MonkeyPatch, tool: str, function: str, args: dict[str, Any],
+    error: type[Exception],
+) -> None:
+    def refuse(*a: Any, **k: Any) -> dict[str, Any]:
+        raise error("not this one")
+
+    monkeypatch.setattr(edits, function, refuse)
+    assert _call(graph, tool, args) == {"ok": False, "refused": worker.refusal("not this one")}
+
+
+@pytest.mark.parametrize(("tool", "function", "args"), REQUIREMENT_WRITES)
+def test_an_unexpected_requirement_write_error_does_not_kill_the_worker(
+    graph: Path, monkeypatch: pytest.MonkeyPatch, tool: str, function: str, args: dict[str, Any],
+) -> None:
+    def fail(*a: Any, **k: Any) -> dict[str, Any]:
+        raise PermissionError("read-only disk")
+
+    monkeypatch.setattr(edits, function, fail)
+    line = json.dumps({"id": 8, "tool": tool, "args": args, "graph": str(graph)}).encode()
+    assert json.loads(worker.answer(line)) == {"id": 8, "ok": False, "error": "read-only disk"}
+
+
+@pytest.mark.parametrize(("tool", "table", "upsert", "item_id"), [
+    ("requirement", "requirement", {"requirements": [REQUIREMENT]}, "RULE-1"),
+    ("known_issue", "known_issue", {"known_issues": [KNOWN_ISSUE]}, "BUG-1"),
+])
+def test_a_delete_with_no_dry_run_argument_previews_and_leaves_the_graph_unchanged(
+    graph: Path, tool: str, table: str, upsert: dict[str, Any], item_id: str,
+) -> None:
+    assert _call(graph, f"kg_upsert_{tool}", upsert)["ok"] is True
+    confirmed = _call(graph, f"kg_confirm_{tool}", {"id": item_id, "reason": "read a.py"})
+    assert confirmed["ok"] is True and _count(graph, table) == 1
+    before = graph.read_bytes()
+
+    preview = _call(graph, f"kg_delete_{tool}", {"ids": [item_id]})["result"]
+    assert preview["dry_run"] is True and preview["written"] is False
+    assert len(preview["would_delete"]) == 1
+    assert graph.read_bytes() == before
+
+    deleted = _call(graph, f"kg_delete_{tool}", {"ids": [item_id], "dry_run": False})["result"]
+    assert deleted["dry_run"] is False
+    assert _count(graph, table) == 0
+
+
+@pytest.mark.parametrize(("tool", "args"), [(tool, args) for tool, _, args in REQUIREMENT_WRITES])
+def test_a_requirement_write_to_a_missing_graph_is_refused(
+    tmp_path: Path, tool: str, args: dict[str, Any],
+) -> None:
+    reply = _call(tmp_path / "absent.db", tool, args)
+    assert reply["ok"] is False
+    assert reply["refused"]["written"] is False and reply["refused"]["error"]
+    assert not (tmp_path / "absent.db").exists()
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("kg_confirm_requirement", {"id": "RULE-404", "reason": "read it"}),
+    ("kg_delete_known_issue", {"ids": ["BUG-404"]}),
+])
+def test_a_requirement_write_the_graph_refuses_leaves_it_unchanged(
+    graph: Path, tool: str, args: dict[str, Any],
+) -> None:
+    before = graph.read_bytes()
+    reply = _call(graph, tool, args)
+    assert reply["ok"] is False and "404" in reply["refused"]["error"]
+    assert graph.read_bytes() == before
 
 
 def test_the_loader_returns_the_shim_without_the_package() -> None:

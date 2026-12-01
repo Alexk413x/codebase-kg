@@ -15,11 +15,13 @@ import difflib
 import re
 import sqlite3
 import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from . import cli, links
 from .links import ExternalLink
-from .models import Anchor, Meta, Node, Reference, slashes
+from .models import Anchor, Meta, Node, Reference, posix_path, slashes
 from .schema import (
     MIN_READABLE_VERSION,
     READ_PRAGMAS,
@@ -32,10 +34,12 @@ from .schema import (
 _LEADING_DOT_SLASH = re.compile(r"^(?:\./|/)+")
 _WORD = re.compile(r"[^\W_]+")
 _LIKE_SPECIAL = re.compile(r"([!%_])")
-# Shortest token that is worth matching as a prefix (see `search_ids`).
+# Shortest token that is worth matching as a prefix (see `fts_match`).
 _MIN_PREFIX = 3
 # SQLite refuses more than 32766 bound parameters, so IN-lists are chunked.
 _MAX_PARAMS = 30000
+
+_T = TypeVar("_T")
 
 
 GRAPH_FILENAME = "code_graph.db"
@@ -85,6 +89,18 @@ def tokenize(query: str) -> list[str]:
     """
     out = [p.lower() for word in _WORD.findall(query) for p in split_identifier(word)]
     return list(dict.fromkeys(out))
+
+
+def fts_match(tokens: Sequence[str]) -> str:
+    """The FTS5 expression that matches any of `tokens`.
+
+    Tokens of three or more characters are matched as prefixes so a partial
+    identifier still finds its node. Shorter ones are matched exactly: a prefix
+    search for "to" hits "tonight", "token" and "tools", which is pure noise rather
+    than a partial identifier anyone typed on purpose. Quoting keeps the input from
+    being FTS syntax.
+    """
+    return " OR ".join(f'"{t}"*' if len(t) >= _MIN_PREFIX else f'"{t}"' for t in tokens)
 
 
 class CodeGraph:
@@ -155,6 +171,15 @@ class CodeGraph:
     def _q(self, sql: str, params: tuple[object, ...] | dict[str, object] = ()) -> sqlite3.Cursor:
         with self._lock:
             return self._conn.execute(sql, params)
+
+    def read(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Run `fn` on this graph's read-only connection, holding its lock.
+
+        `fn` must fetch every row it needs before it returns, and must not call
+        another method of this graph.
+        """
+        with self._lock:
+            return fn(self._conn)
 
     # -------------------------------------------------------------------- meta
     @property
@@ -316,18 +341,13 @@ class CodeGraph:
     def search_ids(self, query: str, limit: int) -> list[tuple[str, float]]:
         """FTS5 hits as `(node_id, relevance)`, best first.
 
-        Tokens of three or more characters are matched as prefixes so a partial
-        identifier still finds its node. Shorter ones are matched exactly: a
-        prefix search for "to" hits "tonight", "token" and "tools", which is
-        pure noise rather than a partial identifier anyone typed on purpose.
-
         bm25 returns a negative score where more-negative is better; it is
         flipped here so callers can treat bigger as better.
         """
         tokens = tokenize(query)
         if not tokens:
             return []
-        match = " OR ".join(f'"{t}"*' if len(t) >= _MIN_PREFIX else f'"{t}"' for t in tokens)
+        match = fts_match(tokens)
         try:
             rows = self._q(
                 "SELECT node_id, bm25(node_fts) AS rank FROM node_fts"
@@ -500,8 +520,12 @@ class CodeGraph:
         ).fetchall()
         return {r["v"]: int(r["n"]) for r in rows}
 
+    def _stored_anchor_paths(self) -> list[str]:
+        return [r["path"] for r in self._q("SELECT DISTINCT path FROM anchor")]
+
     def anchor_paths(self) -> list[str]:
-        return [r["path"] for r in self._q("SELECT DISTINCT path FROM anchor ORDER BY path")]
+        """Each distinct anchored path, normalized as `Anchor.path` is, and sorted."""
+        return sorted({posix_path(path) for path in self._stored_anchor_paths()})
 
     def sources(self) -> dict[str, str]:
         """`path -> sha` for every anchored file that has a recorded baseline.
@@ -510,7 +534,10 @@ class CodeGraph:
         the working tree against. Empty for a graph built with no source tree in
         reach — which reads as "no baseline", never as "nothing changed".
         """
-        return {r["path"]: r["sha"] for r in self._q("SELECT path, sha FROM source ORDER BY path")}
+        return {
+            posix_path(r["path"]): r["sha"]
+            for r in self._q("SELECT path, sha FROM source ORDER BY path")
+        }
 
     def node_ids_for_paths(self, paths: list[str]) -> list[str]:
         """Every node anchored on any of `paths`, sorted.
@@ -521,10 +548,12 @@ class CodeGraph:
         whole graph's worth of paths is one bounded set of queries rather than
         one per file.
         """
-        if not paths:
+        wanted = {posix_path(path) for path in paths}
+        stored = [p for p in self._stored_anchor_paths() if posix_path(p) in wanted]
+        if not stored:
             return []
         rows = self._in_chunks(
-            "SELECT DISTINCT node_id FROM anchor WHERE path IN ({marks})", list(paths)
+            "SELECT DISTINCT node_id FROM anchor WHERE path IN ({marks})", stored
         )
         return sorted({r["node_id"] for r in rows})
 

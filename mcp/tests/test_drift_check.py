@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from codebase_kg.models import Anchor, Meta, Node
+from codebase_kg.models import Anchor, Meta, Node, Requirement, RequirementLink
 from codebase_kg.writer import build
 
 HOOKS = Path(__file__).resolve().parent.parent.parent / "git-hooks"
@@ -274,6 +274,268 @@ def test_the_commit_hook_imports_one_implementation() -> None:
     assert commit_hook.analyze is g.analyze
     assert commit_hook.digests_for is g.digests_for
     assert commit_hook.drift_candidates is g.drift_candidates
+    assert commit_hook.requirements_on_changed is g.requirements_on_changed
+
+
+# --- the requirements on the staged files (SCHEMA.md §14.8) ------------------
+REQUIREMENTS_HEADER = (
+    "[codebase-kg] Requirements on staged files (kg_requirement shows each):"
+)
+DRIFT_ONLY_REPORT = """\
+[codebase-kg] Code-graph staleness check on the staged changes (advisory - your commit is going through).
+[codebase-kg]
+[codebase-kg]   1 mapped file(s) changed since knowledge/code_graph.db was built - the anchors still resolve, the descriptions may not:
+[codebase-kg]     ~ src/ui/Known.kt
+[codebase-kg]
+[codebase-kg]   Run  /codebase-kg:refresh  to bring the graph back in line.
+[codebase-kg]   Nothing is blocked; this is a heads-up.
+[codebase-kg]   Skip this check with SKIP_KG=1.
+[codebase-kg] Repo-wide: 1 mapped file(s) and 1 node(s) no longer match what knowledge/code_graph.db was built against. Run /codebase-kg:audit.
+""".splitlines()
+
+
+def _node(node_id: str, *paths: str) -> Node:
+    return Node(
+        id=node_id, kind="Ui", description="Ranks the feed.",
+        anchors=[Anchor(p) for p in paths], edges=[], section="UI",
+    )
+
+
+def _requirement(req_id: str, title: str, *node_ids: str) -> Requirement:
+    return Requirement(
+        id=req_id, title=title, requirement="The feed is ranked.", origin="stated",
+        links=[RequirementLink(kind="implemented-by", node_id=n) for n in node_ids],
+    )
+
+
+def _rebuild(
+    repo: Path,
+    nodes: list[Node],
+    requirements: list[Requirement] | None = None,
+    *,
+    root: str = "src",
+    version: int | None = None,
+) -> None:
+    build(
+        repo / "knowledge" / "code_graph.db",
+        Meta(codebase="test", root=root, generated="2026-08-01"),
+        nodes,
+        source_root=repo / root,
+        requirements=requirements or [],
+        version=version,
+    )
+
+
+def _stage(repo: Path, path: str, data: bytes = REWRITTEN) -> None:
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_bytes(data)
+    _git(repo, "add", path)
+
+
+def _requirement_lines(err: str) -> list[str]:
+    lines = err.splitlines()
+    assert REQUIREMENTS_HEADER in lines, f"no requirement list:\n{err}"
+    return lines[lines.index(REQUIREMENTS_HEADER) + 1 :]
+
+
+def test_a_staged_file_lists_every_requirement_on_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [
+            _requirement("REQ-2", "Recency counts", "known"),
+            _requirement("REQ-1", "The feed is ranked", "known"),
+        ],
+    )
+    _stage(repo, "src/ui/Known.kt")
+    assert _requirement_lines(_run_commit_hook(repo, monkeypatch)) == [
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked), REQ-2 (Recency counts)"
+    ]
+
+
+def test_only_staged_files_with_a_linked_node_are_listed_sorted_by_path(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "src" / "ui" / "Zed.kt").write_bytes(ORIGINAL)
+    (repo / "src" / "ui" / "Alpha.kt").write_bytes(ORIGINAL)
+    (repo / "src" / "ui" / "Unlinked.kt").write_bytes(ORIGINAL)
+    _rebuild(
+        repo,
+        [
+            _node("known", "ui/Known.kt"),
+            _node("zed", "ui/Zed.kt"),
+            _node("alpha", "ui/Alpha.kt"),
+            _node("unlinked", "ui/Unlinked.kt"),
+        ],
+        [_requirement("REQ-1", "The feed is ranked", "zed", "alpha", "known")],
+    )
+    for name in ("Zed", "Alpha", "Unlinked", "Unmapped"):
+        _stage(repo, f"src/ui/{name}.kt")
+    assert _requirement_lines(_run_commit_hook(repo, monkeypatch)) == [
+        "[codebase-kg]   src/ui/Alpha.kt: REQ-1 (The feed is ranked)",
+        "[codebase-kg]   src/ui/Zed.kt: REQ-1 (The feed is ranked)",
+    ]
+
+
+def test_the_requirement_list_follows_the_drift_report_and_standing_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _stage(repo, "src/ui/Known.kt")
+    assert _run_commit_hook(repo, monkeypatch).splitlines() == [
+        *DRIFT_ONLY_REPORT,
+        REQUIREMENTS_HEADER,
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked)",
+    ]
+
+
+def test_a_requirement_is_listed_when_nothing_else_is_reported(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _git(repo, "rm", "-q", "--cached", "src/ui/Known.kt")
+    _git(repo, "commit", "-qm", "untrack")
+    _stage(repo, "src/ui/Known.kt", ORIGINAL)
+    assert _run_commit_hook(repo, monkeypatch).splitlines() == [
+        REQUIREMENTS_HEADER,
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked)",
+    ]
+
+
+def test_a_staged_deletion_names_the_requirement(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _git(repo, "rm", "-q", "src/ui/Known.kt")
+    assert _requirement_lines(_run_commit_hook(repo, monkeypatch)) == [
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked)"
+    ]
+
+
+def test_a_staged_rename_names_the_requirement_on_the_old_path(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _git(repo, "mv", "src/ui/Known.kt", "src/ui/Renamed.kt")
+    assert _requirement_lines(_run_commit_hook(repo, monkeypatch)) == [
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked)"
+    ]
+
+
+def test_an_empty_root_matches_repo_relative_anchors(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "src/ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+        root="",
+    )
+    _stage(repo, "src/ui/Known.kt")
+    assert _requirement_lines(_run_commit_hook(repo, monkeypatch)) == [
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (The feed is ranked)"
+    ]
+
+
+def test_a_file_outside_the_root_does_not_match_an_anchor_of_the_same_name(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _stage(repo, "ui/Known.kt")
+    assert "Requirements" not in _run_commit_hook(repo, monkeypatch)
+
+
+@pytest.mark.parametrize("version", [3, 4, None], ids=["v3", "v4", "v5-without-links"])
+def test_a_graph_without_requirement_links_prints_only_the_drift_report(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, version: int | None
+) -> None:
+    _rebuild(repo, [_node("known", "ui/Known.kt")], version=version)
+    _stage(repo, "src/ui/Known.kt")
+    assert _run_commit_hook(repo, monkeypatch).splitlines() == DRIFT_ONLY_REPORT
+
+
+def test_staged_files_that_touch_no_linked_node_print_only_the_drift_report(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "src" / "ui" / "Linked.kt").write_bytes(ORIGINAL)
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt"), _node("linked", "ui/Linked.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "linked")],
+    )
+    _git(repo, "add", "src/ui/Linked.kt")
+    _git(repo, "commit", "-qm", "linked")
+    _stage(repo, "src/ui/Known.kt")
+    assert _run_commit_hook(repo, monkeypatch).splitlines() == DRIFT_ONLY_REPORT
+
+
+def test_nothing_staged_lists_no_requirements(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    assert _run_commit_hook(repo, monkeypatch) == ""
+
+
+@pytest.mark.parametrize(
+    ("module", "failing"),
+    [
+        (commit_hook, "repo_staleness"),
+        (commit_hook, "requirements_on_changed"),
+        (g, "read_requirement_links"),
+        (g, "requirements_by_path"),
+    ],
+)
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_a_failure_inside_the_check_is_reported_and_exits_zero(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: object,
+    failing: str,
+    error: type[Exception],
+) -> None:
+    def fail(*_args: object) -> None:
+        raise error("boom")
+
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "The feed is ranked", "known")],
+    )
+    _stage(repo, "src/ui/Known.kt")
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("SKIP_KG", raising=False)
+    monkeypatch.setattr(module, failing, fail)
+    assert commit_hook.main() == 0
+    err = capsys.readouterr().err
+    assert "[codebase-kg] commit check did not finish: boom" in err
+    assert "src/ui/Known.kt" in err
 
 
 # --- the checkout's line endings are not a change ----------------------------

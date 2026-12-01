@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-import difflib
 import sqlite3
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import clean, cli, links, writer
+from . import clean, cli, codec, links, schema, writer
 from .coverage import resolve_source_base
 from .edit_core import Change, EditError, apply
 from .links import ExternalLink, LinkError
 from .models import Anchor, Node, Reference, ReferenceFormatError
-from .schema import REFERENCE_DDL, REFERENCE_TABLE, SCHEMA_VERSION, has_reference_table
+from .schema import (
+    REFERENCE_DDL,
+    REFERENCE_TABLE,
+    REFERENCE_VERSION,
+    SCHEMA_VERSION,
+    has_reference_table,
+)
 
 #: Scalar node columns an upsert may set, in the order they appear in the DDL.
 #: `id` is not here: it is the key, not a field, and "renaming" a node is a
@@ -72,18 +77,27 @@ def _ensure_reference_table(conn: sqlite3.Connection) -> list[Change]:
     if has_reference_table(conn):
         return []
     conn.execute(REFERENCE_DDL)
-    changes = [Change("reference", REFERENCE_TABLE, "created")]
+    return [
+        Change("reference", REFERENCE_TABLE, "created"),
+        *_raise_schema_version(conn, REFERENCE_VERSION),
+    ]
+
+
+def ensure_requirement_tables(conn: sqlite3.Connection) -> list[Change]:
+    """Only a requirement or known-issue write calls this: it moves the graph to v5 (§14.10)."""
+    schema.ensure_requirement_tables(conn)
+    return _raise_schema_version(conn, SCHEMA_VERSION)
+
+
+def _raise_schema_version(conn: sqlite3.Connection, version: int) -> list[Change]:
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     found = int(row["value"]) if row else 0
-    if found < SCHEMA_VERSION:
-        conn.execute(
-            "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
-        )
-        changes.append(
-            Change("meta", "schema_version", "updated",
-                   {"schema_version": (str(found), str(SCHEMA_VERSION))})
-        )
-    return changes
+    if found >= version:
+        return []
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+    return [
+        Change("meta", "schema_version", "updated", {"schema_version": (str(found), str(version))})
+    ]
 
 
 def ensure_link_table(conn: sqlite3.Connection) -> list[Change]:
@@ -109,6 +123,14 @@ def prune_sources(conn: sqlite3.Connection) -> list[Change]:
     return [Change("source", r["path"], "deleted", {"sha": (r["sha"], None)}) for r in orphans]
 
 
+def source_base(conn: sqlite3.Connection, graph_dir: Path) -> Path | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'root'").fetchone()
+    anchored = [
+        r["path"] for r in conn.execute("SELECT DISTINCT path FROM anchor ORDER BY path")
+    ]
+    return resolve_source_base(graph_dir, row["value"] if row else "", anchored)
+
+
 def _stamp_sources(
     conn: sqlite3.Connection, graph_dir: Path, nodes: list[Node], rehash: set[str]
 ) -> list[Change]:
@@ -122,11 +144,7 @@ def _stamp_sources(
     if wanted <= kept.keys():
         return []
 
-    row = conn.execute("SELECT value FROM meta WHERE key = 'root'").fetchone()
-    anchored = [
-        r["path"] for r in conn.execute("SELECT DISTINCT path FROM anchor ORDER BY path")
-    ]
-    base = resolve_source_base(graph_dir, row["value"] if row else "", anchored)
+    base = source_base(conn, graph_dir)
     report = writer.BuildReport()
     fresh = writer.stamp_hashes(nodes, base, report, kept) if base is not None else kept
 
@@ -156,22 +174,20 @@ def _stamp_sources(
 # --------------------------------------------------------------------------- #
 # kg_upsert_node
 # --------------------------------------------------------------------------- #
-def _reject_unknown(raw: Mapping[str, Any], accepted: tuple[str, ...], where: str) -> None:
-    """Refuse a key outside `accepted`, naming the closest accepted key.
+def reject_unknown(raw: Mapping[str, Any], accepted: tuple[str, ...], where: str) -> None:
+    try:
+        codec.reject_unknown_keys(raw, accepted, where)
+    except codec.DecodeError as exc:
+        raise EditError(f"{exc} Nothing was written.") from exc
 
-    A misspelled key that is dropped silently reads as a successful write, so the
-    caller never learns the field was not set.
-    """
-    unknown = [str(key) for key in raw if key not in accepted]
-    if not unknown:
-        return
-    found = []
-    for key in unknown:
-        close = difflib.get_close_matches(key, accepted, n=1)
-        found.append(f"unknown key {key!r}" + (f", did you mean {close[0]!r}?" if close else ""))
-    raise EditError(
-        f"{where}: {'; '.join(found)} Accepted keys: {', '.join(accepted)}. Nothing was written."
-    )
+
+def require_reason(reason: object, where: str) -> str:
+    if not isinstance(reason, str) or not reason.strip():
+        raise EditError(
+            f"{where}: a reason is required, as a non-empty string, not {reason!r}. "
+            "Nothing was written."
+        )
+    return reason.strip()
 
 
 def _parse_anchors(raw: object, node_id: str) -> list[Anchor]:
@@ -182,7 +198,7 @@ def _parse_anchors(raw: object, node_id: str) -> list[Anchor]:
         if isinstance(item, str):
             out.append(Anchor.parse(item))
         elif isinstance(item, Mapping):
-            _reject_unknown(item, ANCHOR_KEYS, f"node '{node_id}', anchor {dict(item)!r}")
+            reject_unknown(item, ANCHOR_KEYS, f"node '{node_id}', anchor {dict(item)!r}")
             path = str(item.get("path") or "").strip()
             symbol = item.get("symbol")
             out.append(Anchor(path=path, symbol=str(symbol) if symbol else None))
@@ -196,7 +212,7 @@ def _parse_links(raw: object, node_id: str) -> list[ExternalLink]:
         raise EditError(f"node '{node_id}': `external_links` must be a list")
     for item in raw:
         if isinstance(item, Mapping):
-            _reject_unknown(item, LINK_KEYS, f"node '{node_id}', external link {dict(item)!r}")
+            reject_unknown(item, LINK_KEYS, f"node '{node_id}', external link {dict(item)!r}")
     try:
         return links.dedupe(ExternalLink.parse(item) for item in raw)
     except LinkError as exc:
@@ -208,7 +224,7 @@ def _parse_references(raw: object, node_id: str) -> list[Reference]:
         raise EditError(f"node '{node_id}': `references` must be a list")
     for item in raw:
         if isinstance(item, Mapping):
-            _reject_unknown(item, REFERENCE_KEYS, f"node '{node_id}', reference {dict(item)!r}")
+            reject_unknown(item, REFERENCE_KEYS, f"node '{node_id}', reference {dict(item)!r}")
     try:
         return [Reference.parse(item) for item in raw]
     except ReferenceFormatError as exc:
@@ -383,7 +399,7 @@ def upsert_node(path: str | Path, nodes: Iterable[Mapping[str, Any]]) -> dict[st
             f"Merge them -- the second would silently win."
         )
     for patch in patches:
-        _reject_unknown(patch, NODE_KEYS, f"node '{str(patch['id']).strip()}'")
+        reject_unknown(patch, NODE_KEYS, f"node '{str(patch['id']).strip()}'")
     rebaseline = {node_id: _rebaseline_flag(p, node_id) for node_id, p in zip(ids, patches)}
     graph_dir = Path(path).resolve().parent
 

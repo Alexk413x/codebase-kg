@@ -114,7 +114,11 @@ def test_the_tool_input_may_be_json_text_or_an_object(repo: Path) -> None:
 
 @pytest.mark.parametrize("args", [None, "text", {}, {"tool_name": "Grep"}, {"tool_name": "Grep", "tool_input": "{broken",
                                                                           "cwd": "relative", "session_id": 7}])
-def test_a_call_the_gate_cannot_read_answers_an_empty_object(args: Any) -> None:
+def test_a_call_the_gate_cannot_read_answers_an_empty_object(
+    args: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A call without a cwd falls back to the process cwd; this repo has its own graph.
+    monkeypatch.chdir(tmp_path)
     result = search_gate.call(args, "c")
     assert result["isError"] is False and json.loads(result["content"][0]["text"]) == {}
 

@@ -32,11 +32,13 @@ The artifact is SQLite, so no skill edits it with `Write`/`Edit`. The skills tha
 size of the change picks between them.
 
 **Targeted — the MCP write tools.** `kg_upsert_node`, `kg_delete_node`, `kg_add_link`,
-`kg_remove_link`, `kg_add_reference`, `kg_remove_reference`. Reach for these when a skill is fixing a
+`kg_remove_link`, `kg_add_reference`, `kg_remove_reference`, `kg_upsert_requirement`,
+`kg_delete_requirement`, `kg_confirm_requirement`, `kg_upsert_known_issue`,
+`kg_delete_known_issue`, `kg_confirm_known_issue`. Reach for these when a skill is fixing a
 handful of nodes: one description, an anchor that moved, a link into another graph. Each call is
 atomic, runs `kg_validate` against the result before it lands, and reports every field it changed.
 `kg_upsert_node` refuses a key it does not know and says nothing was written. Only a skill that
-lists a write tool in `allowed-tools` can call it without a prompt: `refresh` lists all six, and
+lists a write tool in `allowed-tools` can call it without a prompt: `refresh` lists all twelve, and
 `link` lists `kg_upsert_node`, `kg_add_link` and `kg_remove_link`. `build` lists none, because a
 bootstrap is bulk work; it fixes a few bad nodes by editing the JSON and building again.
 

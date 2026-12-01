@@ -282,6 +282,23 @@ def test_the_graph_write_tools_are_allowed_without_a_prompt() -> None:
     assert not re.fullmatch(group["matcher"], "mcp__plugin_other_other__kg_upsert_node")
 
 
+@pytest.mark.parametrize("prefix", ["mcp__plugin_codebase-kg_codebase-kg__", "mcp__codebase-kg__"])
+def test_the_requirement_and_known_issue_writes_are_allowed_and_their_reads_are_not_matched(
+    prefix: str,
+) -> None:
+    import json
+    import re
+
+    config = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
+    (group,) = [g for g in config["hooks"]["PreToolUse"] if "kg_hook_allow_write" in json.dumps(g)]
+    for name in (
+        "kg_upsert_requirement", "kg_delete_requirement", "kg_confirm_requirement",
+        "kg_upsert_known_issue", "kg_delete_known_issue", "kg_confirm_known_issue",
+    ):
+        assert re.fullmatch(group["matcher"], prefix + name), name
+    for name in ("kg_requirement", "kg_requirements_for", "kg_overlaps", "kg_known_issues"):
+        assert not re.fullmatch(group["matcher"], prefix + name), name
+
 
 # --- the interpreter launcher ------------------------------------------------
 ROOT = HOOKS.parent

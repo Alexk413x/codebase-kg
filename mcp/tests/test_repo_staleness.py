@@ -422,7 +422,7 @@ def test_an_error_in_the_check_is_never_a_block(
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(g, "_git", _fake_git(hook_repo, "M\tsrc/ui/Known.kt"))
-    monkeypatch.setattr(g, "repo_staleness", boom)
+    monkeypatch.setattr(g, "repo_digests", boom)
     assert g.main() == 0
     assert "did not run" in capsys.readouterr().err
 
