@@ -21,27 +21,38 @@ import os
 import sqlite3
 import tempfile
 import time
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from . import clean, links
 from .coverage import COVERS_KEY, EXEMPT_KEY, format_patterns
-from .models import Meta, Node, slashes
+from .models import KnownIssue, Meta, Node, Requirement, RequirementLink, slashes
 from .schema import (
     APPLICATION_ID,
     DDL,
+    KNOWN_ISSUE_DDL,
+    KNOWN_ISSUE_TABLE,
     MIN_READABLE_VERSION,
     NODE_TABLE,
     PAGE_SIZE,
     REFERENCE_DDL,
     REFERENCE_TABLE,
+    REQUIREMENT_DDL,
+    REQUIREMENT_FTS_TABLE,
+    REQUIREMENT_LINK_TABLE,
+    REQUIREMENT_TABLE,
     SCHEMA_VERSION,
     split_identifier,
 )
 
 DanglingPolicy = Literal["error", "drop"]
+
+_REFERENCE_VERSION = 4
+_REQUIREMENT_VERSION = 5
 
 _RESERVED_META = frozenset(
     {"schema_version", "codebase", "root", "generated", "counterpart", "language", COVERS_KEY, EXEMPT_KEY}
@@ -83,6 +94,14 @@ def fts_text(node: Node) -> str:
             parts += split_identifier(a.symbol)
     parts += [ref.title for ref in node.references]
     return " ".join(p for p in parts if p)
+
+
+def requirement_fts_text(req: Requirement) -> str:
+    """The search payload for one requirement, shared with the write tools like `fts_text`."""
+    parts: list[str] = []
+    for text in (req.id, req.title, req.requirement, req.acceptance):
+        parts += split_identifier(text)
+    return " ".join(parts)
 
 
 def content_sha(data: bytes) -> str:
@@ -196,6 +215,86 @@ def _validate(
     return sorted(seen.values(), key=lambda n: n.id)
 
 
+def _target_version(version: int | None, keep_v3: bool) -> int:
+    if keep_v3:
+        if version not in (None, MIN_READABLE_VERSION):
+            raise BuildError(f"keep_v3=True conflicts with version {version}")
+        return MIN_READABLE_VERSION
+    if version is None:
+        return SCHEMA_VERSION
+    if version not in range(MIN_READABLE_VERSION, SCHEMA_VERSION + 1):
+        raise BuildError(
+            f"unknown schema version {version}; expected "
+            f"{MIN_READABLE_VERSION} to {SCHEMA_VERSION}"
+        )
+    return version
+
+
+def _check_shape(
+    version: int,
+    nodes: list[Node],
+    requirements: list[Requirement],
+    known_issues: list[KnownIssue],
+) -> None:
+    """Refuse rows that `version` has no table for, so a build never drops them silently."""
+    if version < _REFERENCE_VERSION and any(n.references for n in nodes):
+        raise BuildError("a v3 graph has no reference table, so its nodes cannot carry references")
+    if version >= _REQUIREMENT_VERSION:
+        return
+    for rows, table in ((requirements, REQUIREMENT_TABLE), (known_issues, KNOWN_ISSUE_TABLE)):
+        if rows:
+            raise BuildError(
+                f"a v{version} graph has no {table} table, so it cannot carry these rows"
+            )
+
+
+def _refuse_duplicate_ids(ids: list[str], what: str) -> None:
+    dupes = sorted(i for i, count in Counter(ids).items() if count > 1)
+    if dupes:
+        raise BuildError(f"duplicate {what} ids: {', '.join(dupes)}")
+
+
+def _stored_target(link: RequirementLink) -> str | None:
+    return None if link.target is None else links.normalize_target(link.target)
+
+
+def _validate_requirements(requirements: list[Requirement], node_ids: set[str]) -> None:
+    _refuse_duplicate_ids([r.id for r in requirements], "requirement")
+    known_ids = {r.id for r in requirements}
+    for req in requirements:
+        issues = clean.requirement_problems(req, known_ids)
+        if issues:
+            raise BuildError(f"requirement '{req.id}': {'; '.join(issues)}")
+        seen: set[tuple[str, str | None]] = set()
+        for link in req.links:
+            if link.node_id is not None and link.node_id not in node_ids:
+                raise BuildError(
+                    f"requirement '{req.id}' links to node '{link.node_id}', "
+                    "which is not in the graph"
+                )
+            end = link.node_id if link.node_id is not None else _stored_target(link)
+            if (link.kind, end) in seen:
+                raise BuildError(
+                    f"requirement '{req.id}' lists the {link.kind} link to '{end}' twice"
+                )
+            seen.add((link.kind, end))
+
+
+def _validate_known_issues(
+    known_issues: list[KnownIssue], requirements: list[Requirement], node_ids: set[str]
+) -> None:
+    _refuse_duplicate_ids([k.id for k in known_issues], "known issue")
+    known_ids = {r.id for r in requirements}
+    for issue in known_issues:
+        issues = clean.known_issue_problems(issue, known_ids)
+        if issues:
+            raise BuildError(f"known issue '{issue.id}': {'; '.join(issues)}")
+        if issue.node_id not in node_ids:
+            raise BuildError(
+                f"known issue '{issue.id}' names node '{issue.node_id}', which is not in the graph"
+            )
+
+
 def _write(
     conn: sqlite3.Connection,
     meta: Meta,
@@ -203,12 +302,19 @@ def _write(
     sources: dict[str, str],
     report: BuildReport,
     *,
-    keep_v3: bool = False,
+    version: int,
+    requirements: list[Requirement],
+    known_issues: list[KnownIssue],
 ) -> None:
-    conn.executescript(DDL.replace(REFERENCE_DDL, "") if keep_v3 else DDL)
+    ddl = DDL
+    if version < _REFERENCE_VERSION:
+        ddl = ddl.replace(REFERENCE_DDL, "")
+    if version < _REQUIREMENT_VERSION:
+        ddl = ddl.replace(REQUIREMENT_DDL, "").replace(KNOWN_ISSUE_DDL, "")
+    conn.executescript(ddl)
 
     rows_meta = {
-        "schema_version": str(MIN_READABLE_VERSION if keep_v3 else SCHEMA_VERSION),
+        "schema_version": str(version),
         "codebase": meta.codebase,
         "root": meta.root,
         "generated": meta.generated,
@@ -265,12 +371,15 @@ def _write(
             for link in links.dedupe(n.links)
         ],
     )
-    if not keep_v3:
+    if version >= _REFERENCE_VERSION:
         insert_references(conn, nodes)
     conn.executemany(
         "INSERT INTO node_fts (node_id, text) VALUES (?, ?)",
         [(n.id, fts_text(n)) for n in nodes],
     )
+    if version >= _REQUIREMENT_VERSION:
+        insert_requirements(conn, requirements)
+        insert_known_issues(conn, known_issues)
 
     report.nodes = len(nodes)
     report.anchors = sum(len(n.anchors) for n in nodes)
@@ -290,6 +399,51 @@ def insert_references(conn: sqlite3.Connection, nodes: Iterable[Node]) -> None:
     )
 
 
+def insert_requirements(conn: sqlite3.Connection, requirements: Iterable[Requirement]) -> None:
+    """Write `requirement`, `requirement_link` and `requirement_fts` rows.
+
+    Rows go in sorted, so the order of the input does not change the file.
+    """
+    ordered = sorted(requirements, key=lambda r: r.id)
+    conn.executemany(
+        f"INSERT INTO {REQUIREMENT_TABLE}"
+        " (id, title, requirement, acceptance, why, status, gap, origin, section)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (r.id, r.title, r.requirement, r.acceptance, r.why, r.status, r.gap, r.origin,
+             r.section)
+            for r in ordered
+        ],
+    )
+    link_rows = [
+        (r.id, x.kind, x.node_id, _stored_target(x), x.fingerprint, x.cleared_reason)
+        for r in ordered
+        for x in r.links
+    ]
+    conn.executemany(
+        f"INSERT INTO {REQUIREMENT_LINK_TABLE}"
+        " (req_id, kind, node_id, target, fingerprint, cleared_reason)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        sorted(link_rows, key=lambda row: (row[0], row[1], row[2] or "", row[3] or "")),
+    )
+    conn.executemany(
+        f"INSERT INTO {REQUIREMENT_FTS_TABLE} (req_id, text) VALUES (?, ?)",
+        [(r.id, requirement_fts_text(r)) for r in ordered],
+    )
+
+
+def insert_known_issues(conn: sqlite3.Connection, known_issues: Iterable[KnownIssue]) -> None:
+    conn.executemany(
+        f"INSERT INTO {KNOWN_ISSUE_TABLE}"
+        " (id, node_id, symptom, workaround, url, fingerprint, checked_reason)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (k.id, k.node_id, k.symptom, k.workaround, k.url, k.fingerprint, k.checked_reason)
+            for k in sorted(known_issues, key=lambda k: k.id)
+        ],
+    )
+
+
 def build(
     path: str | Path,
     meta: Meta,
@@ -300,6 +454,9 @@ def build(
     sources: dict[str, str] | None = None,
     rebaseline: bool = False,
     keep_v3: bool = False,
+    requirements: Iterable[Requirement] = (),
+    known_issues: Iterable[KnownIssue] = (),
+    version: int | None = None,
 ) -> BuildReport:
     """Write `nodes` to a fresh `code_graph.db` at `path`, atomically.
 
@@ -309,27 +466,58 @@ def build(
     baselines and re-hashes everything — say that only when the descriptions
     have actually been re-checked against the code.
 
-    `keep_v3=True` writes the v3 shape (no `reference` table, version stamp 3). Only
-    the edit engine asks for it, so an edit to a v3 graph does not upgrade it; the
-    nodes must carry no references.
+    `version` is the schema shape to write and stamp, `SCHEMA_VERSION` when None.
+    An older shape lets an edit to an older graph leave it at its version: 3 has
+    no `reference`, requirement or known-issue tables, and 4 has no requirement
+    or known-issue tables. `keep_v3=True` means `version=3`.
+
+    Stored fingerprints and their reasons are written as given. A build never
+    computes one (SCHEMA.md §14.4).
 
     Returns a `BuildReport`. Raises `BuildError` (having written nothing) when
     the input cannot produce a valid graph.
     """
     target = Path(path)
     report = BuildReport()
+    shape = _target_version(version, keep_v3)
     ordered = _validate(list(nodes), dangling, report)
-    if keep_v3 and any(n.references for n in ordered):
-        raise BuildError("a v3 graph has no reference table, so its nodes cannot carry references")
+    rules = list(requirements)
+    defects = list(known_issues)
+    _check_shape(shape, ordered, rules, defects)
+    node_ids = {n.id for n in ordered}
+    _validate_requirements(rules, node_ids)
+    _validate_known_issues(defects, rules, node_ids)
+    resolved = _resolve_sources(ordered, source_root, sources, rebaseline, report)
 
-    carried = {} if rebaseline and source_root is not None else dict(sources or {})
+    _write_atomically(
+        target,
+        partial(
+            _write, meta=meta, nodes=ordered, sources=resolved, report=report,
+            version=shape, requirements=rules, known_issues=defects,
+        ),
+    )
+    return report
+
+
+def _resolve_sources(
+    nodes: list[Node],
+    source_root: str | Path | None,
+    sources: dict[str, str] | None,
+    rebaseline: bool,
+    report: BuildReport,
+) -> dict[str, str]:
+    """The `source` rows to write: recorded baselines, plus a hash for each path without one."""
     if source_root is not None:
-        resolved = stamp_hashes(ordered, Path(source_root), report, carried)
-    else:
-        anchored = {a.path for n in ordered for a in n.anchors}
-        resolved = {p: s for p, s in carried.items() if p in anchored}
-        report.hashed = len(resolved)
+        carried = {} if rebaseline else dict(sources or {})
+        return stamp_hashes(nodes, Path(source_root), report, carried)
+    anchored = {a.path for n in nodes for a in n.anchors}
+    resolved = {p: s for p, s in (sources or {}).items() if p in anchored}
+    report.hashed = len(resolved)
+    return resolved
 
+
+def _write_atomically(target: Path, fill: Callable[[sqlite3.Connection], None]) -> None:
+    """Fill a temporary database and move it over `target` only when that succeeds."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
@@ -349,7 +537,7 @@ def build(
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("PRAGMA foreign_keys = ON")
             with conn:
-                _write(conn, meta, ordered, resolved, report, keep_v3=keep_v3)
+                fill(conn)
             # Packs the file and drops free pages, so the byte layout depends on
             # the data alone rather than on the order pages happened to be filled.
             conn.execute("VACUUM")
@@ -359,8 +547,6 @@ def build(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-
-    return report
 
 
 def replace_file(tmp: Path, target: Path) -> None:

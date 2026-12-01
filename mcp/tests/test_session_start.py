@@ -259,12 +259,13 @@ def test_a_stale_pin_moves_to_the_installed_release(
 def test_a_development_copy_never_moves_a_pin(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A checkout's version is not a release: a session of it moved a clone's pin to a version it had
     not released."""
+    newest = hook.SCHEMA_SINCE[max(hook.SCHEMA_SINCE)]
     monkeypatch.setattr(hook, "serves_installs", lambda: False)
-    monkeypatch.setattr(hook, "plugin_version", lambda: "0.8.2")
+    monkeypatch.setattr(hook, "plugin_version", lambda: "999.0.0")
     monkeypatch.setattr(hook, "tag_published", lambda url, v: pytest.fail("asked for the tag"))
-    _wire(repo, URL.format("0.7.0"))
+    _wire(repo, URL.format(newest))
     assert hook.advice(repo) is None
-    assert _git(repo, "config", "--get", "diff.codegraph.textconv") == URL.format("0.7.0")
+    assert _git(repo, "config", "--get", "diff.codegraph.textconv") == URL.format(newest)
 
     schema = int(hook.graph_meta(repo / "knowledge" / "code_graph.db", "schema_version"))
     monkeypatch.setattr(hook, "SCHEMA_SINCE", {schema: "0.7.0"})
@@ -283,11 +284,12 @@ def test_a_stale_pin_stays_when_the_new_tag_is_not_published(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A driver that names a missing tag makes `git diff` on the graph fail."""
-    monkeypatch.setattr(hook, "plugin_version", lambda: "0.8.2")
+    newest = hook.SCHEMA_SINCE[max(hook.SCHEMA_SINCE)]
+    monkeypatch.setattr(hook, "plugin_version", lambda: "999.0.0")
     monkeypatch.setattr(hook, "tag_published", lambda url, v: False)
-    _wire(repo, URL.format("0.7.0"))
+    _wire(repo, URL.format(newest))
     assert hook.advice(repo) is None
-    assert _git(repo, "config", "--get", "diff.codegraph.textconv") == URL.format("0.7.0")
+    assert _git(repo, "config", "--get", "diff.codegraph.textconv") == URL.format(newest)
 
 
 def test_an_unmoved_pin_that_cannot_read_the_graph_is_reported(

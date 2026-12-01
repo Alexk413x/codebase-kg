@@ -13,7 +13,12 @@ from .coverage import resolve_source_base
 from .edit_core import Change, EditError, apply
 from .links import ExternalLink, LinkError
 from .models import Anchor, Node, Reference, ReferenceFormatError
-from .schema import REFERENCE_DDL, REFERENCE_TABLE, SCHEMA_VERSION, has_reference_table
+from .schema import (
+    REFERENCE_DDL,
+    REFERENCE_TABLE,
+    REFERENCE_VERSION,
+    has_reference_table,
+)
 
 #: Scalar node columns an upsert may set, in the order they appear in the DDL.
 #: `id` is not here: it is the key, not a field, and "renaming" a node is a
@@ -75,13 +80,13 @@ def _ensure_reference_table(conn: sqlite3.Connection) -> list[Change]:
     changes = [Change("reference", REFERENCE_TABLE, "created")]
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     found = int(row["value"]) if row else 0
-    if found < SCHEMA_VERSION:
+    if found < REFERENCE_VERSION:
         conn.execute(
-            "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(REFERENCE_VERSION),)
         )
         changes.append(
             Change("meta", "schema_version", "updated",
-                   {"schema_version": (str(found), str(SCHEMA_VERSION))})
+                   {"schema_version": (str(found), str(REFERENCE_VERSION))})
         )
     return changes
 

@@ -101,9 +101,9 @@ def _sql(path: Path, statement: str, args: tuple = ()) -> None:
 
 
 # --- the table ---------------------------------------------------------------
-def test_a_build_writes_the_table_and_stamps_v4(db: Path) -> None:
+def test_a_build_writes_the_table_and_stamps_the_current_version(db: Path) -> None:
     assert "reference" in _tables(db)
-    assert _meta_version(db) == SCHEMA_VERSION == 4
+    assert _meta_version(db) == SCHEMA_VERSION == 5
 
 
 @pytest.mark.parametrize(
@@ -224,12 +224,13 @@ def test_a_v3_graph_still_opens_and_reads_as_no_references(v3_db: Path) -> None:
         g.close()
 
 
-def test_upgrade_migrates_v3_to_v4_and_loses_nothing(v3_db: Path, repo: Path) -> None:
+def test_upgrade_migrates_v3_to_current_and_loses_nothing(v3_db: Path, repo: Path) -> None:
     before = _export(v3_db)
     assert upgrade.main([str(v3_db), "--source-root", str(repo)]) == 0
 
-    assert _meta_version(v3_db) == 4
-    assert "reference" in _tables(v3_db)
+    assert _meta_version(v3_db) == SCHEMA_VERSION
+    assert {"reference", "requirement", "requirement_link", "requirement_fts",
+            "known_issue"} <= _tables(v3_db)
     after = _export(v3_db)
     assert after == before
     feed = next(n for n in after["nodes"] if n["id"] == "feed")

@@ -531,8 +531,13 @@ def _rebuilt_bytes(db: Path, tmp_path: Path) -> bytes:
     finally:
         g.close()
     meta, nodes, sources = codec.from_dict(doc)
+    conn = sqlite3.connect(str(db))
+    try:
+        (stamped,) = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    finally:
+        conn.close()
     out = tmp_path / "rebuilt" / "code_graph.db"
-    build(out, meta, nodes, sources=sources)
+    build(out, meta, nodes, sources=sources, version=int(stamped))
     return out.read_bytes()
 
 

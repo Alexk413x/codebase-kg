@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from codebase_kg import build as build_cli
 from codebase_kg import codec, export
-from codebase_kg.models import Anchor, Meta, Node
+from codebase_kg.models import (
+    Anchor,
+    KnownIssue,
+    Meta,
+    Node,
+    Requirement,
+    RequirementLink,
+)
 from codebase_kg.store import CodeGraph
 from codebase_kg.writer import build
 
@@ -334,3 +344,370 @@ def test_the_evals_fixture_graph_json_builds_the_fixture_database(tmp_path: Path
     finally:
         built.close()
         shipped.close()
+
+
+# --- requirement and known-issue rows ----------------------------------------
+SHA_A = "a" * 64
+SHA_B = "0123456789abcdef" * 4
+
+
+def _requirements() -> list[Requirement]:
+    return [
+        Requirement(
+            id="RULE-2", title="Second — rule", requirement="Line one.\r\nLine two.  ",
+            origin="inferred", acceptance="  test_x.py::test_y\n", why="Café → breaks",
+            status="partial", gap="Half. ", section="Recovery",
+            links=[
+                RequirementLink(
+                    kind="tested-by", target="../../other/knowledge/code_graph.db#t",
+                    fingerprint=SHA_B, cleared_reason=" ran the suite\n",
+                ),
+                RequirementLink(kind="implemented-by", node_id="b"),
+                RequirementLink(kind="implemented-by", node_id="a", cleared_reason="moved"),
+                RequirementLink(
+                    kind="implemented-by", target="x.db#n", fingerprint=SHA_A,
+                    cleared_reason="read the code",
+                ),
+                RequirementLink(
+                    kind="tested-by", node_id="a", fingerprint=SHA_A, cleared_reason="r"
+                ),
+            ],
+        ),
+        Requirement(id="RULE-1", title="First", requirement="Holds.", origin="stated"),
+    ]
+
+
+def _known_issues() -> list[KnownIssue]:
+    return [
+        KnownIssue(
+            id="KI-2", node_id="b", symptom="Crashes.\r\n", workaround=" retry ",
+            url="https://example.com/issues/2", fingerprint=SHA_A,
+            checked_reason=" reproduced\t",
+        ),
+        KnownIssue(id="KI-1", node_id="a", symptom="Slow."),
+    ]
+
+
+def _meta_and_nodes() -> tuple[Meta, list[Node]]:
+    return Meta(codebase="x"), [Node(id="a", kind="K"), Node(id="b", kind="K")]
+
+
+def test_rows_survive_the_round_trip_byte_for_byte() -> None:
+    meta, nodes = _meta_and_nodes()
+    sources = {"x.kt": SHA_A}
+    doc = codec.to_dict(meta, nodes, sources, _requirements(), _known_issues())
+    text = json.dumps(doc, ensure_ascii=False)
+    got = codec.decode(json.loads(text))
+
+    assert got.meta == meta
+    assert got.nodes == nodes
+    assert got.sources == sources
+    assert got.requirements == sorted(_requirements(), key=lambda r: r.id)
+    assert got.known_issues == sorted(_known_issues(), key=lambda k: k.id)
+    again = codec.to_dict(
+        got.meta, got.nodes, got.sources, got.requirements, got.known_issues
+    )
+    assert json.dumps(again, ensure_ascii=False) == text
+
+
+def test_rows_are_emitted_in_the_authoring_shape() -> None:
+    meta, nodes = _meta_and_nodes()
+    doc = codec.to_dict(meta, nodes, None, _requirements(), _known_issues())
+
+    assert [r["id"] for r in doc["requirements"]] == ["RULE-1", "RULE-2"]
+    assert [k["id"] for k in doc["known_issues"]] == ["KI-1", "KI-2"]
+    assert doc["requirements"][0] == {
+        "id": "RULE-1", "title": "First", "requirement": "Holds.", "origin": "stated",
+        "acceptance": "", "why": "", "status": "planned", "gap": "", "section": "",
+        "links": [],
+    }
+    links = doc["requirements"][1]["links"]
+    assert [link["kind"] for link in links] == [
+        "tested-by", "implemented-by", "implemented-by", "implemented-by", "tested-by",
+    ]
+    assert links[0] == {
+        "kind": "tested-by", "target": "../../other/knowledge/code_graph.db#t",
+        "fingerprint": SHA_B, "cleared_reason": " ran the suite\n",
+    }
+    assert links[1] == {
+        "kind": "implemented-by", "node": "b", "fingerprint": None, "cleared_reason": "",
+    }
+    assert doc["known_issues"][0] == {
+        "id": "KI-1", "node": "a", "symptom": "Slow.", "workaround": "", "url": "",
+        "fingerprint": None, "checked_reason": "",
+    }
+
+
+def test_rows_come_before_sources_in_the_document() -> None:
+    meta, nodes = _meta_and_nodes()
+    doc = codec.to_dict(meta, nodes, {"x.kt": SHA_A}, _requirements(), _known_issues())
+    assert list(doc)[-4:] == ["nodes", "requirements", "known_issues", "sources"]
+
+
+@pytest.mark.parametrize("empty", [None, []])
+def test_no_arrays_are_emitted_without_rows(empty: list[object] | None) -> None:
+    meta, nodes = _meta_and_nodes()
+    doc = codec.to_dict(meta, nodes, None, empty, empty)
+    assert doc == codec.to_dict(meta, nodes)
+    assert "requirements" not in doc and "known_issues" not in doc
+
+
+def test_each_array_is_independent() -> None:
+    meta, nodes = _meta_and_nodes()
+    only_issues = codec.to_dict(meta, nodes, known_issues=_known_issues())
+    assert "requirements" not in only_issues and "known_issues" in only_issues
+    only_rules = codec.to_dict(meta, nodes, requirements=_requirements())
+    assert "known_issues" not in only_rules and "requirements" in only_rules
+
+
+def test_from_dict_keeps_its_return_shape_and_accepts_rows() -> None:
+    meta, nodes = _meta_and_nodes()
+    doc = codec.to_dict(meta, nodes, {"x.kt": SHA_A}, _requirements(), _known_issues())
+    result = codec.from_dict(doc)
+    assert result == (meta, nodes, {"x.kt": SHA_A})
+    assert "requirements" not in result[0].extra and "known_issues" not in result[0].extra
+
+
+@pytest.mark.parametrize("value", [None, []])
+def test_absent_or_empty_arrays_decode_to_empty_lists(value: list[object] | None) -> None:
+    got = codec.decode({"nodes": [], "requirements": value, "known_issues": value})
+    assert got.requirements == [] and got.known_issues == []
+    bare = codec.decode({"nodes": []})
+    assert bare.requirements == [] and bare.known_issues == []
+
+
+def test_omitted_and_null_optional_fields_default() -> None:
+    got = codec.decode({
+        "nodes": [],
+        "requirements": [{
+            "id": "R", "title": "T", "requirement": "Q", "origin": "stated",
+            "why": None, "status": None, "links": [
+                {"kind": "tested-by", "node": "a", "target": None},
+            ],
+        }, {
+            "id": "S", "title": "T", "requirement": "Q", "origin": "stated", "links": None,
+        }],
+        "known_issues": [{"id": "K", "node": "a", "symptom": "S", "url": None}],
+    })
+    assert got.requirements[0] == Requirement(
+        id="R", title="T", requirement="Q", origin="stated",
+        links=[RequirementLink(kind="tested-by", node_id="a")],
+    )
+    assert got.requirements[1].links == []
+    assert got.known_issues == [KnownIssue(id="K", node_id="a", symptom="S")]
+
+
+def test_decoded_is_frozen() -> None:
+    got = codec.decode({"nodes": []})
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        got.nodes = []  # type: ignore[misc]
+
+
+# --- rejecting bad rows ------------------------------------------------------
+def _req(**over: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "id": "RULE-1", "title": "T", "requirement": "Q", "origin": "stated",
+    }
+    row.update(over)
+    return row
+
+
+def _link(**over: object) -> dict[str, object]:
+    link: dict[str, object] = {"kind": "implemented-by", "node": "a"}
+    link.update(over)
+    return link
+
+
+def _issue(**over: object) -> dict[str, object]:
+    row: dict[str, object] = {"id": "KI-1", "node": "a", "symptom": "S"}
+    row.update(over)
+    return row
+
+
+def _refusal(**top: object) -> str:
+    with pytest.raises(codec.DecodeError) as exc:
+        codec.decode({"nodes": [], **top})
+    return str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("top", "where", "key", "hint"),
+    [
+        ({"requirements": [_req(titel="x")]}, "requirements[0]", "titel", "title"),
+        (
+            {"requirements": [_req(links=[_link(fingerprnt=None)])]},
+            "requirements[0].links[0]", "fingerprnt", "fingerprint",
+        ),
+        (
+            {"requirements": [_req(links=[{"kind": "tested-by", "node_id": "a"}])]},
+            "requirements[0].links[0]", "node_id", "node",
+        ),
+        ({"known_issues": [_issue(symptoms="x")]}, "known_issues[0]", "symptoms", "symptom"),
+        ({"known_issues": [_issue(node_id="a")]}, "known_issues[0]", "node_id", "node"),
+    ],
+)
+def test_an_unknown_key_is_named_with_a_hint(
+    top: dict[str, object], where: str, key: str, hint: str
+) -> None:
+    message = _refusal(**top)
+    assert message.startswith(f"{where}: unknown key '{key}', did you mean '{hint}'? ")
+    assert "Accepted keys: " in message
+    assert "Nothing was written" not in message
+
+
+def test_every_unknown_key_in_a_row_is_named() -> None:
+    message = _refusal(known_issues=[_issue(zzz=1, symptoms="x")])
+    assert "unknown key 'zzz'. " in message
+    assert "unknown key 'symptoms', did you mean 'symptom'? " in message
+
+
+def test_importing_the_codec_does_not_load_the_edit_or_store_layers() -> None:
+    script = (
+        "import sys, codebase_kg.codec\n"
+        "layers = ('edit_core', 'edit_nodes', 'tools', 'upgrade', 'store', 'writer')\n"
+        "print([m for m in layers if 'codebase_kg.' + m in sys.modules])"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert done.stdout.strip() == "[]"
+
+
+def test_a_misspelled_required_key_gets_the_hint_not_a_missing_field_message() -> None:
+    row = _req()
+    row["titel"] = row.pop("title")
+    assert "did you mean 'title'?" in _refusal(requirements=[row])
+
+
+def test_an_unknown_key_without_a_close_match_lists_the_accepted_keys() -> None:
+    message = _refusal(known_issues=[_issue(zzz=1)])
+    assert "unknown key 'zzz'" in message
+    assert "did you mean" not in message
+    assert "checked_reason" in message
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"kind": "tested-by", "node": "a", "target": "x.db#n"},
+        {"kind": "tested-by"},
+        {"kind": "tested-by", "node": None, "target": None},
+    ],
+)
+def test_a_link_needs_exactly_one_of_node_and_target(link: dict[str, object]) -> None:
+    message = _refusal(requirements=[_req(links=[link])])
+    assert message.startswith("requirements[0].links[0]: ")
+    assert "`node`" in message and "`target`" in message
+
+
+@pytest.mark.parametrize("field", ["id", "title", "requirement", "origin"])
+@pytest.mark.parametrize("bad", ["absent", None, "", 7])
+def test_a_requirement_missing_a_required_field_is_refused(field: str, bad: object) -> None:
+    row = _req()
+    if bad == "absent":
+        del row[field]
+    else:
+        row[field] = bad
+    message = _refusal(requirements=[row])
+    assert message.startswith(f"requirements[0]: `{field}` is required")
+
+
+@pytest.mark.parametrize("bad", ["absent", None, "", 7])
+def test_a_link_without_a_kind_is_refused(bad: object) -> None:
+    link = _link(kind=bad)
+    if bad == "absent":
+        del link["kind"]
+    message = _refusal(requirements=[_req(links=[link])])
+    assert message.startswith("requirements[0].links[0]: `kind` is required")
+
+
+@pytest.mark.parametrize("field", ["id", "node", "symptom"])
+@pytest.mark.parametrize("bad", ["absent", None, "", 7])
+def test_a_known_issue_missing_a_required_field_is_refused(field: str, bad: object) -> None:
+    row = _issue()
+    if bad == "absent":
+        del row[field]
+    else:
+        row[field] = bad
+    message = _refusal(known_issues=[row])
+    assert message.startswith(f"known_issues[0]: `{field}` is required")
+
+
+@pytest.mark.parametrize(
+    ("top", "expected"),
+    [
+        ({"requirements": "RULE-1"}, "`requirements` must be a list"),
+        ({"requirements": {"id": "R"}}, "`requirements` must be a list"),
+        ({"known_issues": 3}, "`known_issues` must be a list"),
+        ({"requirements": ["RULE-1"]}, "requirements[0]: must be an object"),
+        ({"known_issues": [None]}, "known_issues[0]: must be an object"),
+        ({"requirements": [_req(links={})]}, "requirements[0]: `links` must be a list"),
+        ({"requirements": [_req(links="a")]}, "requirements[0]: `links` must be a list"),
+        ({"requirements": [_req(links=["a"])]}, "requirements[0].links[0]: must be an object"),
+        ({"requirements": [_req(why=3)]}, "`why` must be a string"),
+        ({"requirements": [_req(status=["done"])]}, "`status` must be a string"),
+        ({"requirements": [_req(links=[_link(node=3)])]}, "`node` must be a string"),
+        ({"requirements": [_req(links=[_link(fingerprint=3)])]}, "`fingerprint` must be a string"),
+        ({"requirements": [_req(links=[_link(cleared_reason=[])])]},
+         "`cleared_reason` must be a string"),
+        ({"known_issues": [_issue(workaround={})]}, "`workaround` must be a string"),
+        ({"known_issues": [_issue(checked_reason=False)]}, "`checked_reason` must be a string"),
+    ],
+)
+def test_a_wrong_type_is_a_decode_error(top: dict[str, object], expected: str) -> None:
+    assert expected in _refusal(**top)
+
+
+@pytest.mark.parametrize(
+    ("top", "where", "expected"),
+    [
+        (
+            {"requirements": [_req(), _req(), _req(status="finished")]},
+            "requirements[2]", "status 'finished'",
+        ),
+        ({"requirements": [_req(origin="guessed")]}, "requirements[0]", "origin 'guessed'"),
+        ({"requirements": [_req(title="x" * 241)]}, "requirements[0]", "240 characters"),
+        (
+            {"requirements": [_req(status="done", gap="g")]},
+            "requirements[0]", "cannot have a gap",
+        ),
+        (
+            {"requirements": [_req(), _req(links=[_link(), _link(kind="uses")])]},
+            "requirements[1].links[1]", "link kind 'uses'",
+        ),
+        (
+            {"requirements": [_req(links=[{"kind": "tested-by", "target": "x.db"}])]},
+            "requirements[0].links[0]", "<db-file>#<node-id>",
+        ),
+        (
+            {"requirements": [_req(links=[_link(fingerprint="abc", cleared_reason="r")])]},
+            "requirements[0].links[0]", "64 lowercase hex",
+        ),
+        (
+            {"known_issues": [_issue(), _issue(fingerprint=SHA_A)]},
+            "known_issues[1]", "`checked_reason`",
+        ),
+        ({"known_issues": [_issue(id="bad id")]}, "known_issues[0]", "id 'bad id'"),
+    ],
+)
+def test_a_value_the_model_refuses_is_a_decode_error_naming_its_position(
+    top: dict[str, object], where: str, expected: str
+) -> None:
+    message = _refusal(**top)
+    assert message.startswith(f"{where}: ")
+    assert expected in message
+
+
+def test_from_dict_refuses_a_bad_row_too() -> None:
+    with pytest.raises(codec.DecodeError, match="did you mean 'title'"):
+        codec.from_dict({"nodes": [], "requirements": [_req(titel="x")]})
+
+
+def test_text_content_and_node_existence_are_not_checked() -> None:
+    got = codec.decode({
+        "nodes": [],
+        "requirements": [_req(requirement="Fixed on 2026-01-01 (ACME-1).", links=[_link()])],
+        "known_issues": [_issue(node="ghost")],
+    })
+    assert got.requirements[0].requirement == "Fixed on 2026-01-01 (ACME-1)."
+    assert got.known_issues[0].node_id == "ghost"

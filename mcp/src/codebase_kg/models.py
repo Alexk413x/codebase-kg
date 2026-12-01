@@ -13,6 +13,7 @@ duplicated git and was the entire source of the old maintenance burden.
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -165,6 +166,166 @@ class Reference:
     def as_dict(self) -> dict[str, str]:
         d = {"url": self.url}
         for name in ("kind", "title", "path", "symbol"):
+            value = getattr(self, name)
+            if value:
+                d[name] = value
+        return d
+
+
+class RequirementFormatError(ValueError):
+    """A requirement, requirement link or known issue that a table CHECK refuses."""
+
+
+def _check_row_id(row_id: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", row_id):
+        raise RequirementFormatError(
+            f"id {row_id!r} must be non-empty letters, digits, `_`, `.` or `-`"
+        )
+
+
+def _check_fingerprint(fingerprint: str | None, reason: str, reason_name: str) -> None:
+    if fingerprint is None:
+        return
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise RequirementFormatError(
+            f"fingerprint {fingerprint!r} must be 64 lowercase hex characters"
+        )
+    if reason == "":
+        raise RequirementFormatError(f"a fingerprint needs a non-empty `{reason_name}`")
+
+
+@dataclass(frozen=True)
+class RequirementLink:
+    """A node that implements or tests a requirement: one row of `requirement_link`."""
+
+    kind: str
+    node_id: str | None = None
+    target: str | None = None
+    fingerprint: str | None = None
+    cleared_reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("implemented-by", "tested-by"):
+            raise RequirementFormatError(
+                f"link kind {self.kind!r} must be `implemented-by` or `tested-by`"
+            )
+        if (self.node_id is None) == (self.target is None):
+            raise RequirementFormatError("a link needs exactly one of `node_id` and `target`")
+        if self.target is not None and self.target.find("#") < 1:
+            raise RequirementFormatError(
+                f"link target {self.target!r} must be `<db-file>#<node-id>`"
+            )
+        _check_fingerprint(self.fingerprint, self.cleared_reason, "cleared_reason")
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> RequirementLink:
+        return cls(
+            kind=row["kind"], node_id=row["node_id"], target=row["target"],
+            fingerprint=row["fingerprint"], cleared_reason=row["cleared_reason"],
+        )
+
+    def as_dict(self) -> dict[str, str]:
+        d = {"kind": self.kind}
+        for name in ("node_id", "target", "fingerprint", "cleared_reason"):
+            value = getattr(self, name)
+            if value:
+                d[name] = value
+        return d
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """What the code must do: one row of `requirement` (SCHEMA.md §14), plus its links."""
+
+    id: str
+    title: str
+    requirement: str
+    origin: str
+    acceptance: str = ""
+    why: str = ""
+    status: str = "planned"
+    gap: str = ""
+    section: str = ""
+    links: list[RequirementLink] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _check_row_id(self.id)
+        if not 0 < len(self.title) <= 240:
+            raise RequirementFormatError(
+                f"requirement {self.id}: title must be 1 to 240 characters"
+            )
+        if self.requirement == "":
+            raise RequirementFormatError(f"requirement {self.id}: `requirement` is empty")
+        if self.status not in ("planned", "partial", "done"):
+            raise RequirementFormatError(
+                f"requirement {self.id}: status {self.status!r} must be "
+                "`planned`, `partial` or `done`"
+            )
+        if self.gap != "" and self.status == "done":
+            raise RequirementFormatError(
+                f"requirement {self.id}: a `done` requirement cannot have a gap"
+            )
+        if self.origin not in ("stated", "inferred"):
+            raise RequirementFormatError(
+                f"requirement {self.id}: origin {self.origin!r} must be `stated` or `inferred`"
+            )
+
+    @classmethod
+    def from_row(
+        cls, row: sqlite3.Row, *, links: list[RequirementLink] | None = None
+    ) -> Requirement:
+        return cls(
+            id=row["id"], title=row["title"], requirement=row["requirement"],
+            origin=row["origin"], acceptance=row["acceptance"], why=row["why"],
+            status=row["status"], gap=row["gap"], section=row["section"],
+            links=[] if links is None else links,
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        d: dict[str, object] = {
+            "id": self.id,
+            "title": self.title,
+            "requirement": self.requirement,
+            "origin": self.origin,
+        }
+        for name in ("acceptance", "why", "status", "gap", "section"):
+            value = getattr(self, name)
+            if value:
+                d[name] = value
+        if self.links:
+            d["links"] = [link.as_dict() for link in self.links]
+        return d
+
+
+@dataclass(frozen=True)
+class KnownIssue:
+    """A defect the code has today: one row of `known_issue` (SCHEMA.md §15)."""
+
+    id: str
+    node_id: str
+    symptom: str
+    workaround: str = ""
+    url: str = ""
+    fingerprint: str | None = None
+    checked_reason: str = ""
+
+    def __post_init__(self) -> None:
+        _check_row_id(self.id)
+        if self.symptom == "":
+            raise RequirementFormatError(f"known issue {self.id}: `symptom` is empty")
+        _check_fingerprint(self.fingerprint, self.checked_reason, "checked_reason")
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> KnownIssue:
+        return cls(
+            id=row["id"], node_id=row["node_id"], symptom=row["symptom"],
+            workaround=row["workaround"], url=row["url"],
+            fingerprint=row["fingerprint"], checked_reason=row["checked_reason"],
+        )
+
+    def as_dict(self) -> dict[str, str]:
+        d = {"id": self.id, "node_id": self.node_id, "symptom": self.symptom}
+        for name in ("workaround", "url", "fingerprint", "checked_reason"):
             value = getattr(self, name)
             if value:
                 d[name] = value

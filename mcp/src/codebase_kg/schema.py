@@ -40,10 +40,19 @@ from .links import EXTERNAL_LINK_DDL
 # bump additive in the other direction: a v3 graph is a v4 graph with no
 # `reference` table, the reader probes for it, and every committed v3 artifact
 # still opens.
-SCHEMA_VERSION = 4
+#
+# 4 -> 5 is for the same reason: an older server's export -> build would drop the
+# `requirement` and `known_issue` rows (SCHEMA.md §14.10). v3 and v4 still open.
+# A write that only adds `reference` stamps `REFERENCE_VERSION`.
+SCHEMA_VERSION = 5
 MIN_READABLE_VERSION = 3
+REFERENCE_VERSION = 4
 
 REFERENCE_TABLE = "reference"
+REQUIREMENT_TABLE = "requirement"
+REQUIREMENT_LINK_TABLE = "requirement_link"
+REQUIREMENT_FTS_TABLE = "requirement_fts"
+KNOWN_ISSUE_TABLE = "known_issue"
 
 # The table a peer graph must query to check that one of our ids exists. Written
 # into `meta` under `links.NODE_TABLE_KEY` because a peer holds no copy of this
@@ -128,12 +137,124 @@ CREATE TABLE reference (
 """
 
 
-def has_reference_table(conn: sqlite3.Connection) -> bool:
-    """Probed, not assumed: a v3 graph has no such table and still opens."""
+# `REQUIREMENT_DDL` and `KNOWN_ISSUE_DDL` are the SQL of SCHEMA.md §14.1 and §15.
+# Each must stay a substring of `DDL` that can be removed to give an older shape.
+REQUIREMENT_DDL = """\
+CREATE TABLE requirement (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    requirement TEXT NOT NULL,
+    acceptance  TEXT NOT NULL DEFAULT '',
+    why         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'planned',
+    gap         TEXT NOT NULL DEFAULT '',
+    origin      TEXT NOT NULL,
+    section     TEXT NOT NULL DEFAULT '',
+    CHECK (id <> '' AND id NOT GLOB '*[^A-Za-z0-9_.-]*'),
+    CHECK (title <> '' AND length(title) <= 240),
+    CHECK (requirement <> ''),
+    CHECK (status IN ('planned', 'partial', 'done')),
+    CHECK (gap = '' OR status <> 'done'),
+    CHECK (origin IN ('stated', 'inferred'))
+) WITHOUT ROWID;
+
+CREATE TABLE requirement_link (
+    req_id         TEXT NOT NULL REFERENCES requirement(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL,
+    node_id        TEXT REFERENCES node(id) ON DELETE RESTRICT,
+    target         TEXT,
+    fingerprint    TEXT,
+    cleared_reason TEXT NOT NULL DEFAULT '',
+    CHECK (kind IN ('implemented-by', 'tested-by')),
+    CHECK ((node_id IS NULL) <> (target IS NULL)),
+    CHECK (target IS NULL OR instr(target, '#') > 1),
+    CHECK (fingerprint IS NULL
+           OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+    CHECK (fingerprint IS NULL OR cleared_reason <> '')
+);
+CREATE UNIQUE INDEX requirement_link_key
+    ON requirement_link(req_id, kind, coalesce(node_id, target));
+CREATE INDEX requirement_link_node ON requirement_link(node_id);
+CREATE INDEX requirement_link_target ON requirement_link(target);
+
+CREATE VIRTUAL TABLE requirement_fts USING fts5(
+    req_id UNINDEXED,
+    text,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
+);
+"""
+
+KNOWN_ISSUE_DDL = """\
+CREATE TABLE known_issue (
+    id          TEXT PRIMARY KEY,
+    node_id     TEXT NOT NULL REFERENCES node(id) ON DELETE RESTRICT,
+    symptom     TEXT NOT NULL,
+    workaround  TEXT NOT NULL DEFAULT '',
+    url         TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT,
+    checked_reason TEXT NOT NULL DEFAULT '',
+    CHECK (id <> '' AND id NOT GLOB '*[^A-Za-z0-9_.-]*'),
+    CHECK (symptom <> ''),
+    CHECK (fingerprint IS NULL
+           OR (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+    CHECK (fingerprint IS NULL OR checked_reason <> '')
+) WITHOUT ROWID;
+CREATE INDEX known_issue_node ON known_issue(node_id);
+"""
+
+_CREATED_OBJECT = re.compile(r"CREATE (?:UNIQUE |VIRTUAL )?(TABLE|INDEX) (\w+)")
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (REFERENCE_TABLE,)
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
     ).fetchone()
     return row is not None
+
+
+def has_reference_table(conn: sqlite3.Connection) -> bool:
+    """Probed, not assumed: a v3 graph has no such table and still opens."""
+    return _has_table(conn, REFERENCE_TABLE)
+
+
+def has_requirement_table(conn: sqlite3.Connection) -> bool:
+    """Probed, not assumed: a v3 or v4 graph has no such table and still opens."""
+    return _has_table(conn, REQUIREMENT_TABLE)
+
+
+def has_known_issue_table(conn: sqlite3.Connection) -> bool:
+    """Probed, not assumed: a v3 or v4 graph has no such table and still opens."""
+    return _has_table(conn, KNOWN_ISSUE_TABLE)
+
+
+def _statements(script: str) -> list[str]:
+    statements: list[str] = []
+    pending = ""
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            statements.append(pending.strip())
+            pending = ""
+    return statements
+
+
+def ensure_requirement_tables(conn: sqlite3.Connection) -> list[str]:
+    """Create the missing §14 and §15 tables and indexes; return the new table names.
+
+    The caller owns the transaction and the `schema_version` stamp.
+    """
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    created: list[str] = []
+    # Not `executescript`: it commits the caller's open transaction.
+    for statement in _statements(REQUIREMENT_DDL + KNOWN_ISSUE_DDL):
+        kind, name = _CREATED_OBJECT.match(statement).groups()
+        if name in present:
+            continue
+        conn.execute(statement)
+        if kind == "TABLE":
+            created.append(name)
+    return created
 
 
 DDL = f"""
@@ -251,6 +372,8 @@ CREATE INDEX edge_dst ON edge(dst);
 {EXTERNAL_LINK_DDL}
 
 {REFERENCE_DDL}
+{REQUIREMENT_DDL}
+{KNOWN_ISSUE_DDL}
 -- Full-text search, persisted in the file. This is the reason the index is
 -- affordable now: it is built once at write time and costs nothing on open,
 -- unlike an in-memory index that would have to be rebuilt on every load.

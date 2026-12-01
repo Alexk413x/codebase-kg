@@ -84,7 +84,7 @@ def _timeout(cap: float) -> float | None:
 # export a graph at that schema, and `git diff` on the graph fails. Add a row with
 # every schema bump (docs/RELEASING.md); test_session_start.py checks the newest
 # schema has one.
-SCHEMA_SINCE = {4: "0.7.0"}
+SCHEMA_SINCE = {4: "0.7.0", 5: "0.19.0"}
 _PINNED_TAG = re.compile(r"codebase-kg--v(\d+(?:\.\d+)*)")
 _PIN_SOURCE = re.compile(
     r"git\+(?P<url>[^\s\"'#]+?)@codebase-kg--v(?P<version>\d+(?:\.\d+)*)"

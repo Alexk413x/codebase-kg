@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from . import tools, upgrade, writer
-from .schema import SCHEMA_VERSION
 from .store import CodeGraph
 
 
@@ -170,9 +169,17 @@ def _land_canonical(edited: Path, target: Path) -> None:
     moves it to v4, and that already happened on the copy.
     """
     try:
-        version, meta, nodes, sources = upgrade.read_any_version(edited)
+        graph = upgrade.read_graph(edited)
         # build() replaces `target` atomically from its own temp file.
-        writer.build(target, meta, nodes, sources=sources, keep_v3=version < SCHEMA_VERSION)
+        writer.build(
+            target,
+            graph.meta,
+            graph.nodes,
+            sources=graph.sources,
+            version=graph.version,
+            requirements=graph.requirements,
+            known_issues=graph.known_issues,
+        )
     except (writer.BuildError, upgrade.UpgradeError) as exc:
         raise EditError(str(exc)) from exc
 

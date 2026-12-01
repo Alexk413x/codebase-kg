@@ -95,11 +95,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        meta, nodes, sources = codec.from_dict(doc)
+        decoded = codec.decode(doc)
     except codec.DecodeError as exc:
         sys.stderr.write(f"[codebase-kg] invalid graph document: {exc}\n")
         return 1
 
+    meta, nodes = decoded.meta, decoded.nodes
     target = Path(args.out) if args.out else DEFAULT_OUT
     # Resolved from the *output* location rather than the CWD, so building into
     # another repo's knowledge/ still hashes that repo's source and not this one.
@@ -125,8 +126,10 @@ def main(argv: list[str] | None = None) -> int:
             nodes,
             dangling="drop" if args.allow_dangling else "error",
             source_root=base,
-            sources=sources,
+            sources=decoded.sources,
             rebaseline=args.rebaseline,
+            requirements=decoded.requirements,
+            known_issues=decoded.known_issues,
         )
     except writer.BuildError as exc:
         sys.stderr.write(
