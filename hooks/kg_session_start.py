@@ -24,6 +24,9 @@ Windows outside WSL, once for the machine, and one line in WSL when the project
 is on a Windows drive, once for the project. Its only write is the record of
 which hints were shown, in the plugin's cache folder.
 
+It also prints one line when the graph has suspect requirement links
+(`requirement_line`), wired or not.
+
 `SKIP_KG` skips all of it, the Codex config refresh included.
 
 The notice is silent unless every one of these holds:
@@ -45,6 +48,7 @@ import re
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +59,7 @@ from _config import (
     find_graph,
     graph_meta,
     load_config,
+    norm_root,
     project_dir,
     read_state,
     skip_kg,
@@ -65,8 +70,10 @@ from _shim_loader import load_shim
 DEFAULT_HOOKS_DIR = ".githooks"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_MANIFEST = PLUGIN_ROOT / ".claude-plugin" / "plugin.json"
-# hooks.json gives this hook 10 s. Every git call below shares one deadline a little
-# inside that, so a stale pin on an offline machine cannot push the hook past it.
+CHECKER = PLUGIN_ROOT / "git-hooks" / "kg_pre_push.py"
+# hooks.json gives this hook 10 s. Every git call and the requirement-link digests
+# share one deadline a little inside that, so a stale pin on an offline machine or a
+# large source file set cannot push the hook past it.
 HOOK_BUDGET = 8.0
 GIT_TIMEOUT = 3
 REPIN_TIMEOUT = 4
@@ -304,6 +311,45 @@ def advice(proj: Path) -> str | None:
     )
 
 
+def _load_checker() -> types.ModuleType:
+    """`git-hooks/kg_pre_push.py`, compiled in memory so no `__pycache__` lands in the plugin folder."""
+    module = types.ModuleType("kg_pre_push")
+    module.__file__ = str(CHECKER)
+    exec(compile(CHECKER.read_text(encoding="utf-8"), str(CHECKER), "exec"), module.__dict__)  # noqa: S102
+    return module
+
+
+def requirement_line(proj: Path) -> str | None:
+    # Caught here, not in main(): a failure must not drop the other lines, one of
+    # which reports a pin that is already moved.
+    try:
+        if _timeout(HOOK_BUDGET) is None:
+            return None
+        cfg = load_config(proj)
+        graph = find_graph(proj, cfg)
+        if graph is None:
+            return None
+        checker = _load_checker()
+        links = checker.read_requirement_links(graph)
+        if not links:
+            return None
+        base = proj / norm_root(str(cfg.get("root") or graph_meta(graph, "root")))
+        digests: dict[str, str] = {}
+        for path in checker.link_paths(links):
+            # A partial set of digests would give a count that is too low.
+            if _timeout(HOOK_BUDGET) is None:
+                return None
+            try:
+                if (base / path).is_file():
+                    digests[path] = checker.content_sha((base / path).read_bytes())
+            except OSError:
+                continue
+        count = checker.suspect_count(links, digests)
+        return checker.suspect_text(count) if count > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def on_windows() -> bool:
     return sys.platform == "win32"
 
@@ -391,7 +437,7 @@ def main() -> None:
             return
         cwd = data.get("cwd")
         proj = project_dir(cwd if isinstance(cwd, str) else None)
-        messages = [advice(proj), platform_hint(proj)]
+        messages = [advice(proj), requirement_line(proj), platform_hint(proj)]
         if "--codex" in sys.argv[1:]:
             messages.append(refresh_codex_config(PLUGIN_ROOT))
         text = "\n".join(m for m in messages if m)

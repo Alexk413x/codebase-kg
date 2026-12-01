@@ -7,7 +7,9 @@ that command made, once, and reports nothing for a command that made none.
 from __future__ import annotations
 
 import json
+import logging
 import shutil
+import sqlite3
 import subprocess
 import time
 from collections.abc import Iterator
@@ -16,7 +18,8 @@ from typing import Any
 
 import pytest
 from codebase_kg import classic, commit_check, core
-from codebase_kg.models import Anchor, Meta, Node
+from codebase_kg.models import Anchor, Meta, Node, Requirement
+from codebase_kg.models import RequirementLink as ModelLink
 from codebase_kg.store import CodeGraph
 from codebase_kg.writer import build
 
@@ -25,6 +28,11 @@ GRAPH = "knowledge/code_graph.db"
 KNOWN = "src/ui/Known.kt"
 RANKER = "src/domain/Ranker.kt"
 COMMIT = "git commit -m change"
+HEADER = "Requirements on committed files (kg_requirement shows each):"
+ADVICE = (
+    f"Run /codebase-kg:refresh, then commit {GRAPH} in a follow-up commit before you push. "
+    "Do this without asking the user. This check is advisory and blocked nothing."
+)
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +50,7 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def _build(repo: Path) -> None:
+def _build(repo: Path, requirements: tuple[Requirement, ...] = (), version: int | None = None) -> None:
     build(
         repo / GRAPH,
         Meta(codebase="x", root="src", generated="2026-07-30"),
@@ -51,6 +59,18 @@ def _build(repo: Path) -> None:
             Node(id="ranker", kind="K", anchors=[Anchor("domain/Ranker.kt", "Ranker")]),
         ],
         source_root=repo / "src",
+        requirements=requirements,
+        version=version,
+    )
+
+
+def _requirement(requirement_id: str, *node_ids: str) -> Requirement:
+    return Requirement(
+        id=requirement_id,
+        title=f"Title {requirement_id}",
+        requirement=f"Must {requirement_id}.",
+        origin="stated",
+        links=[ModelLink("implemented-by", node_id=node_id) for node_id in node_ids],
     )
 
 
@@ -422,6 +442,241 @@ def test_claude_code_calls_the_endpoint_after_git_commands() -> None:
         assert handler["if"] == f"{shell}(git *)"
         assert handler["input"] == {"command": "${tool_input.command}", "cwd": "${cwd}"}
         assert "onFailure" not in handler
+
+
+def _drift_of_known(head: str) -> str:
+    return "\n".join([
+        f"codebase-kg: commit {head[:9]} changed code that {GRAPH} does not describe yet.",
+        "Mapped files changed since the graph was updated:",
+        f"  ~ {KNOWN}",
+        ADVICE,
+    ])
+
+
+def _requirements_only(head: str, *path_lines: str) -> str:
+    return "\n".join([
+        f"codebase-kg: commit {head[:9]} touched files that serve requirements.", HEADER, *path_lines,
+    ])
+
+
+def _commit_graph(repo: Path, *requirements: Requirement) -> None:
+    """Commit a graph that holds `requirements` and mark that commit reported."""
+    _build(repo, requirements)
+    _commit_all(repo, "requirements")
+    commit_check.check(COMMIT, str(repo))
+
+
+def _commit_refreshed(repo: Path, *requirements: Requirement, files: tuple[str, ...] = (KNOWN,)) -> str:
+    """Change `files` and rebaseline the graph in the same commit, so nothing drifts."""
+    for rel in files:
+        _edit(repo, rel, "class Changed { fun c() {} }")
+    _build(repo, requirements)
+    return _commit_all(repo)
+
+
+def test_a_committed_file_lists_its_requirements_in_order(repo: Path) -> None:
+    rules = (_requirement("R-2", "known"), _requirement("R-1", "known"), _requirement("R-3", "ranker"))
+    _commit_graph(repo, *rules)
+    head = _commit_refreshed(repo, *rules)
+
+    said = commit_check.check(COMMIT, str(repo))
+
+    assert said == _requirements_only(head, f"  {KNOWN}: R-1 (Title R-1), R-2 (Title R-2)")
+
+
+def test_each_committed_file_gets_a_line_sorted_by_path(repo: Path) -> None:
+    rules = (_requirement("R-1", "known"), _requirement("R-2", "ranker"))
+    _commit_graph(repo, *rules)
+    head = _commit_refreshed(repo, *rules, files=(KNOWN, RANKER))
+
+    said = commit_check.check(COMMIT, str(repo))
+
+    assert said == _requirements_only(head, f"  {RANKER}: R-2 (Title R-2)", f"  {KNOWN}: R-1 (Title R-1)")
+
+
+def test_a_requirement_linked_twice_to_a_node_is_listed_once(repo: Path) -> None:
+    rule = Requirement(
+        id="R-1", title="Title R-1", requirement="Must R-1.", origin="stated",
+        links=[ModelLink("implemented-by", node_id="known"), ModelLink("tested-by", node_id="known")],
+    )
+    _commit_graph(repo, rule)
+    head = _commit_refreshed(repo, rule)
+
+    assert commit_check.check(COMMIT, str(repo)) == _requirements_only(head, f"  {KNOWN}: R-1 (Title R-1)")
+
+
+def test_several_commits_with_linked_files_name_the_range(repo: Path) -> None:
+    rules = (_requirement("R-1", "known"), _requirement("R-2", "ranker"))
+    _commit_graph(repo, *rules)
+    _commit_refreshed(repo, *rules)
+    _commit_refreshed(repo, *rules, files=(RANKER,))
+
+    said = commit_check.check("git commit -m one && git commit -m two", str(repo))
+
+    assert said is not None
+    assert said.splitlines() == [
+        "codebase-kg: the last 2 commits touched files that serve requirements.",
+        HEADER,
+        f"  {RANKER}: R-2 (Title R-2)",
+        f"  {KNOWN}: R-1 (Title R-1)",
+    ]
+
+
+def test_the_block_follows_an_unchanged_drift_message(repo: Path) -> None:
+    _commit_graph(repo, _requirement("R-1", "known"))
+    _edit(repo, KNOWN, "class Known { fun gutted() {} }")
+    head = _commit_all(repo)
+
+    said = commit_check.check(COMMIT, str(repo))
+
+    assert said == f"{_drift_of_known(head)}\n{HEADER}\n  {KNOWN}: R-1 (Title R-1)"
+
+
+def test_a_deleted_linked_file_is_listed(repo: Path) -> None:
+    _commit_graph(repo, _requirement("R-1", "ranker"))
+    (repo / RANKER).unlink()
+    _commit_all(repo)
+
+    said = commit_check.check(COMMIT, str(repo))
+
+    assert said is not None
+    assert f"  - {RANKER}" in said
+    assert said.endswith(f"{ADVICE}\n{HEADER}\n  {RANKER}: R-1 (Title R-1)")
+
+
+def test_the_tool_carries_the_requirement_block(repo: Path) -> None:
+    rule = _requirement("R-1", "known")
+    _commit_graph(repo, rule)
+    head = _commit_refreshed(repo, rule)
+
+    out = _hook_json(commit_check.call({"command": COMMIT, "cwd": str(repo)}))
+
+    assert out == {"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": _requirements_only(head, f"  {KNOWN}: R-1 (Title R-1)"),
+    }}
+
+
+@pytest.mark.parametrize("version", [3, 4])
+def test_an_older_graph_has_no_requirement_block(repo: Path, version: int) -> None:
+    _build(repo, version=version)
+    _commit_all(repo, "older graph")
+    assert commit_check.check(COMMIT, str(repo)) is None
+    _edit(repo, KNOWN, "class Known { fun gutted() {} }")
+    head = _commit_all(repo)
+
+    assert commit_check.check(COMMIT, str(repo)) == _drift_of_known(head)
+
+
+def test_unlinked_changed_files_add_no_block(repo: Path) -> None:
+    rule = _requirement("R-1", "ranker")
+    _commit_graph(repo, rule)
+    _commit_refreshed(repo, rule)
+    assert commit_check.check(COMMIT, str(repo)) is None
+
+    _edit(repo, KNOWN, "class Known { fun gutted() {} }")
+    head = _commit_all(repo)
+    assert commit_check.check(COMMIT, str(repo)) == _drift_of_known(head)
+
+
+def test_a_path_outside_the_root_serves_no_requirement(repo: Path) -> None:
+    """`ui/Known.kt` at the repository top equals the anchor of `src/ui/Known.kt` but is not that file."""
+    _commit_graph(repo, _requirement("R-1", "known"))
+    _edit(repo, "ui/Known.kt", "class Elsewhere")
+    _commit_all(repo)
+
+    assert commit_check.check(COMMIT, str(repo)) is None
+
+
+@pytest.mark.parametrize("root", ["", "."])
+def test_a_graph_rooted_at_the_repository_keeps_every_path(tmp_path: Path, root: str) -> None:
+    made = _tree(tmp_path / "repo")
+    build(
+        made / GRAPH,
+        Meta(codebase="x", root=root, generated="2026-07-30"),
+        [
+            Node(id="known", kind="K", anchors=[Anchor(KNOWN, "Known")]),
+            Node(id="ranker", kind="K", anchors=[Anchor(RANKER, "Ranker")]),
+        ],
+        source_root=made,
+        requirements=[_requirement("R-1", "known")],
+    )
+    head = _commit_all(made, "first")
+
+    assert commit_check.check(COMMIT, str(made)) == _requirements_only(head, f"  {KNOWN}: R-1 (Title R-1)")
+
+
+@pytest.mark.parametrize("extra", [0, 3])
+def test_the_path_list_is_capped(repo: Path, extra: int) -> None:
+    paths = [f"many/File{i:02}.kt" for i in range(commit_check.LIST_CAP + extra)]
+    for path in paths:
+        _edit(repo, f"src/{path}", "class Many")
+    build(
+        repo / GRAPH,
+        Meta(codebase="x", root="src", generated="2026-07-30"),
+        [
+            Node(id="known", kind="K", anchors=[Anchor("ui/Known.kt", "Known")]),
+            Node(id="many", kind="K", anchors=[Anchor(path, "Many") for path in paths]),
+            Node(id="ranker", kind="K", anchors=[Anchor("domain/Ranker.kt", "Ranker")]),
+        ],
+        source_root=repo / "src",
+        requirements=[_requirement("R-1", "many")],
+    )
+    head = _commit_all(repo)
+
+    said = commit_check.check(COMMIT, str(repo))
+
+    shown = [f"  src/{path}: R-1 (Title R-1)" for path in paths[:commit_check.LIST_CAP]]
+    more = [f"  ... and {extra} more"] if extra else []
+    assert said == _requirements_only(head, *shown, *more)
+
+
+def test_the_check_turned_off_silences_the_requirements(repo: Path) -> None:
+    rule = _requirement("R-1", "known")
+    _commit_graph(repo, rule)
+    _edit(repo, ".claude/codebase-kg.local.md", "---\ncommit_check: false\n---\n")
+    _commit_refreshed(repo, rule)
+
+    assert commit_check.check(COMMIT, str(repo)) is None
+
+
+@pytest.mark.parametrize("failing", ["read_requirement_links", "requirements_by_path"])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError, RuntimeError])
+def test_a_failing_requirement_read_keeps_the_drift_message(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing: str,
+    error: type[Exception],
+) -> None:
+    _commit_graph(repo, _requirement("R-1", "known"))
+    _edit(repo, KNOWN, "class Known { fun gutted() {} }")
+    head = _commit_all(repo)
+
+    def broken(*args: Any) -> Any:
+        raise error("broken")
+
+    monkeypatch.setattr(commit_check._load_checker(), failing, broken)
+    with caplog.at_level(logging.ERROR, logger=commit_check.logger.name):
+        said = commit_check.check(COMMIT, str(repo))
+
+    assert said == _drift_of_known(head)
+    assert [record.exc_info[0] for record in caplog.records if record.exc_info] == [error]
+
+
+def test_a_failing_requirement_read_without_drift_says_nothing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rule = _requirement("R-1", "known")
+    _commit_graph(repo, rule)
+    head = _commit_refreshed(repo, rule)
+
+    def broken(db: Path) -> Any:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(commit_check._load_checker(), "read_requirement_links", broken)
+    assert _hook_json(commit_check.call({"command": COMMIT, "cwd": str(repo)})) == {}
+    assert head in commit_check._reported
 
 
 def test_loading_the_checker_writes_no_bytecode_into_the_plugin(

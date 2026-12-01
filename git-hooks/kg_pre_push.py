@@ -35,6 +35,10 @@ When the gate blocks, the message tells the Claude session or the person
 pushing to run `/codebase-kg:refresh`, commit the graph and push again. The
 hook itself never runs a model.
 
+A push also prints how many local requirement links are suspect (SCHEMA.md
+§14.8), judged against the digests of the pushed tips. That line never changes
+the exit code: requirements block nothing.
+
 The escape hatches are deliberate and all explicit:
 
   * `KG_STALE_ACK=<n>` where `<n>` is the total stale-file count this run
@@ -66,10 +70,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import re
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -414,6 +420,129 @@ def classify(anchored, baselines, current):
 # --- end verbatim copy --------------------------------------------------------
 
 
+# --- requirement links (verbatim copy of codebase_kg/staleness.py) ------------
+# Copied rather than imported, same as everything above. Stored fingerprints
+# depend on this byte layout.
+def _framed_sha(tag: str, texts: tuple[str, ...], digests: Mapping[str, str]) -> str:
+    pairs = [field for path in sorted(digests) for field in (path, digests[path])]
+    sha = hashlib.sha256()
+    for field in (tag, *texts, *pairs):
+        data = field.encode("utf-8")
+        sha.update(b"%d:%s" % (len(data), data))
+    return sha.hexdigest()
+
+
+def fingerprint(requirement: str, acceptance: str, digests: Mapping[str, str]) -> str:
+    """The fingerprint of a requirement link (SCHEMA.md §14.3)."""
+    return _framed_sha("requirement", (requirement, acceptance), digests)
+
+
+def link_state(stored: str | None, current: str | None) -> str:
+    """One link's state from its stored and current fingerprints."""
+    if stored is None:
+        return "unconfirmed"
+    if current is None:
+        return "unverifiable"
+    return "confirmed" if stored == current else "suspect"
+
+
+# --- end verbatim copy --------------------------------------------------------
+
+
+class RequirementLink(NamedTuple):
+    """One `node_id` row of `requirement_link`, with what its fingerprint covers.
+
+    `anchors` holds the node's root-relative paths, or None when the graph has no
+    such node.
+    """
+
+    requirement_id: str
+    title: str
+    requirement: str
+    acceptance: str
+    node_id: str
+    fingerprint: str | None
+    anchors: tuple[str, ...] | None
+
+
+def read_requirement_links(db: Path) -> list[RequirementLink]:
+    """The graph's local requirement links, ordered by requirement, node and kind.
+
+    `target` links are left out: a hook opens no peer graph. A graph without the
+    requirement tables, or one sqlite cannot read, has no links.
+    """
+    try:
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT r.id, r.title, r.requirement, r.acceptance, l.node_id, l.fingerprint, n.id"
+            " FROM requirement_link AS l"
+            " JOIN requirement AS r ON r.id = l.req_id"
+            " LEFT JOIN node AS n ON n.id = l.node_id"
+            " WHERE l.node_id IS NOT NULL"
+            " ORDER BY r.id, l.node_id, l.kind"
+        ).fetchall()
+        anchors: dict[str, set[str]] = {}
+        for node_id, path in conn.execute(
+            "SELECT node_id, path FROM anchor"
+            " WHERE node_id IN (SELECT node_id FROM requirement_link)"
+        ):
+            # The package fingerprints the normalized path, so the hook must too.
+            anchors.setdefault(node_id, set()).add(posixpath.normpath(path.replace("\\", "/")))
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return [
+        RequirementLink(*row, None if found is None else tuple(sorted(anchors.get(found, ()))))
+        for *row, found in rows
+    ]
+
+
+def link_states(
+    links: Iterable[RequirementLink], digests: Mapping[str, str]
+) -> list[tuple[RequirementLink, str]]:
+    """Each link with its state, in input order. `digests` is keyed by anchor path."""
+    out: list[tuple[RequirementLink, str]] = []
+    for link in links:
+        state = "unverifiable"
+        if link.anchors is not None:
+            current = None
+            if all(path in digests for path in link.anchors):
+                covered = {path: digests[path] for path in link.anchors}
+                current = fingerprint(link.requirement, link.acceptance, covered)
+            state = link_state(link.fingerprint, current)
+        out.append((link, state))
+    return out
+
+
+def suspect_count(links: Iterable[RequirementLink], digests: Mapping[str, str]) -> int:
+    return sum(state == "suspect" for _, state in link_states(links, digests))
+
+
+def suspect_text(n: int) -> str:
+    """The line the pre-push and SessionStart hooks share (SCHEMA.md §14.8)."""
+    return f"{n} requirement links are suspect; kg_requirement shows them"
+
+
+def link_paths(links: Iterable[RequirementLink]) -> list[str]:
+    """The anchor paths to digest before judging `links`."""
+    return sorted({path for link in links for path in link.anchors or ()})
+
+
+def requirements_by_path(
+    links: Iterable[RequirementLink], paths: Iterable[str]
+) -> dict[str, list[tuple[str, str]]]:
+    """`(id, title)` of the requirements each path serves; a path serving none is left out."""
+    served: dict[str, set[tuple[str, str]]] = {}
+    for link in links:
+        for path in link.anchors or ():
+            served.setdefault(path, set()).add((link.requirement_id, link.title))
+    return {path: sorted(served[path]) for path in paths if path in served}
+
+
 def is_source(rel: str, root: str, graph_rel: str | None, covers=None, exempt=None) -> bool:
     """Does a changed file count as source the graph should have mapped?
 
@@ -536,7 +665,9 @@ def _root_to_rel(path: str, root: str) -> str:
     return f"{root}/{path}" if root else path
 
 
-def repo_staleness(graph: Graph, root: str, revs: list[str]) -> Staleness:
+def repo_staleness(
+    graph: Graph, root: str, revs: list[str], read: dict[str, str] | None = None
+) -> Staleness:
     """Every anchored file in the repo against its baseline, read out of git.
 
     The question neither hook was asking. `analyze` compares a change set, so a
@@ -546,11 +677,15 @@ def repo_staleness(graph: Graph, root: str, revs: list[str]) -> Staleness:
     Read from `revs` rather than the working tree for the same reason the change
     set is: a push of a branch that is not checked out would otherwise be
     compared against whatever happens to be on disk.
+
+    `read`, when given, receives the digests keyed by anchor path.
     """
     anchored = sorted(graph.anchored)
     by_rel = {_root_to_rel(p, root): p for p in anchored}
     digests = digests_for(list(by_rel), revs)
     current = {by_rel[rel]: sha for rel, sha in digests.items()}
+    if read is not None:
+        read.update(current)
     return classify(anchored, graph.baselines, current)
 
 
@@ -759,6 +894,17 @@ def acknowledged(stale: list[str]) -> bool:
     return ack.isdigit() and int(ack) == len(stale)
 
 
+def _emit_suspects(db: Path, digests: Mapping[str, str]) -> None:
+    # Catches everything here: an error that reached `main` would return 0 and
+    # release a push the staleness gate blocked.
+    try:
+        count = suspect_count(read_requirement_links(db), digests)
+        if count:
+            sys.stderr.write(f"[codebase-kg] {suspect_text(count)}\n")
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"[codebase-kg] requirement check did not run: {exc}\n")
+
+
 def main() -> int:
     """Run the check. Returns 1 only for unacknowledged stale mapped files.
 
@@ -818,13 +964,15 @@ def _run() -> int:
 
     # The repo-wide pass, over every anchored file rather than the change set.
     revs = push_tips(refs) or ["HEAD"]
-    split = repo_staleness(graph, root, revs)
+    digests: dict[str, str] = {}
+    split = repo_staleness(graph, root, revs, digests)
     blocked = bool(split.stale) and not acknowledged(split.stale)
 
     if any(findings):
         _emit(findings, graph_rel, blocked=blocked)
     if split.stale:
         _emit_stale(split.stale, stale_nodes(graph, split.stale), graph_rel, root, blocked)
+    _emit_suspects(repo / graph_rel, digests)
     return 1 if blocked else 0
 
 

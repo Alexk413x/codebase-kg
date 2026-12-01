@@ -6,7 +6,7 @@ no `knowledge/code_graph.db`. The server start runs in every session.
 
 | File | Role |
 |---|---|
-| `hooks.json` | Plugin hook config for Claude Code. Every gate is a hook of type `mcp_tool` on the plugin's second MCP server, `codebase-kg-hooks` (see "The hook relay"), so no process starts. PreToolUse on `Grep\|Glob\|Bash\|PowerShell` calls `kg_hook_pre`, which holds the search gate and the push gate. PostToolUse on `Bash(git *)` and `PowerShell(git *)` calls `kg_hook_commit_check`. PreToolUse on the six graph write tools calls `kg_hook_allow_write`. SessionStart on `startup\|resume\|clear` → `kg_server_start.py`, then `kg_session_start.py`. Every command hook is `. "${CLAUDE_PLUGIN_ROOT}/mcp/launch/run/<script>.cmd"`; see "How a hook starts" below. |
+| `hooks.json` | Plugin hook config for Claude Code. Every gate is a hook of type `mcp_tool` on the plugin's second MCP server, `codebase-kg-hooks` (see "The hook relay"), so no process starts. PreToolUse on `Grep\|Glob\|Bash\|PowerShell` calls `kg_hook_pre`, which holds the search gate and the push gate. PostToolUse on `Bash(git *)` and `PowerShell(git *)` calls `kg_hook_commit_check`. PreToolUse on the twelve graph write tools calls `kg_hook_allow_write`. SessionStart on `startup\|resume\|clear` → `kg_server_start.py`, then `kg_session_start.py`. Every command hook is `. "${CLAUDE_PLUGIN_ROOT}/mcp/launch/run/<script>.cmd"`; see "How a hook starts" below. |
 | `codex-hooks.json` | The same hooks for Codex, named by `hooks` in `.codex-plugin/plugin.json`: the search gate and push gate on `Bash`, the credit hook on codebase-kg MCP calls, and the session notice. It has no `if`, `Grep`, `Glob` or `PowerShell` entry, because Codex ignores `if` and reports shell commands as `Bash`, so each script decides for itself whether a command is a search or a push. It has no server start hook: the `--start` option of `mcp/launch/kg_headers.py`, which the Codex config table runs as its headers helper, or the stdio shim starts the server. `commandWindows` runs `py -3` and names the script through `$env:PLUGIN_ROOT`, because Codex runs it in PowerShell, where `${CLAUDE_PLUGIN_ROOT}` is empty; `command` runs `python3`. |
 | `copilot-hooks.json` | The hooks for GitHub Copilot CLI, named by `hooks` in `.github/plugin/plugin.json`: `preToolUse` runs `kg_copilot.py` with `python`. |
 | `kg_copilot.py` | The Copilot CLI adapter. Turns Copilot's hook payloads into the shape the shared search gate and push gate read, so those scripts stay unchanged. |
@@ -15,7 +15,7 @@ no `knowledge/code_graph.db`. The server start runs in every session.
 | `kg_search_gate.py` | The gate. Denies a search aimed at mapped code with the instruction to query the graph, and keeps doing it — a query buys credit, a located search is free, a repeat always passes. |
 | `kg_push_gate.py` | The push gate. Denies an agent's `git push` while any mapped file is stale against `HEAD`. |
 | `kg_server_start.py` | The server start, and the session register. Starts the shared HTTP server when nothing answers on the `server_port` setting, or a server this copy may replace does, and registers the session. One line only when the port belongs to another program, a codebase-kg server holds it that this user's state files do not name (a server in WSL also answers on Windows), the server does not come up, or this is a development copy and another build holds the port. |
-| `kg_session_start.py` | The unwired-clone notice. One line when this clone has the committed checkers but no `core.hooksPath` or no `diff.codegraph.textconv`. It never wires a clone. In a wired clone it moves the release the diff driver pins to the installed plugin's, and with `--codex` it runs `_codex_config.py`. |
+| `kg_session_start.py` | The unwired-clone notice. One line when this clone has the committed checkers but no `core.hooksPath` or no `diff.codegraph.textconv`. It never wires a clone. In a wired clone it moves the release the diff driver pins to the installed plugin's, and with `--codex` it runs `_codex_config.py`. It also prints one line when the graph has suspect requirement links. |
 | `_codex_config.py` | Moves the codebase-kg paths in Codex's `config.toml` to the installed plugin's folder after an update. |
 | `_config.py` | Reads `root`, `covers` and `exempt` from the committed graph's `meta` table (auto-discovers `knowledge/code_graph.db`); a gitignored `.claude/codebase-kg.local.md` may override. Decides whether a path reaches mapped code. Holds the helpers the hooks share: state files, the deny output, the `SKIP_KG` test. |
 | `_shell_search.py` | The search gate's shell-command parsing: which clauses of a Bash or PowerShell command are searches, where each looks and for what. The gate decision stays in `kg_search_gate.py`. |
@@ -285,7 +285,7 @@ files with the total count.
   command, so blocking on failure would stop `git status` when the server is down.
 - **The agent refreshes, without asking.** When this hook denies, the reason tells the agent to run
   `/codebase-kg:refresh`, commit the graph and push again without asking the user. A second hook answers
-  `allow` for the six graph write tools (`kg_hook_allow_write`), so the refresh does not stop at a
+  `allow` for the twelve graph write tools (`kg_hook_allow_write`), so the refresh does not stop at a
   permission prompt: a graph update changes no code, and the graph file is in git. Deny and ask rules in
   your own settings still apply. The pre-push hook runs no refresh of its own. When the agent pushes
   again with a current graph, nothing is stale and neither hook acts.
@@ -315,6 +315,43 @@ type `mcp_tool`, so no process starts. The server answers the tool `kg_hook_comm
   says nothing. The push gate still blocks a push while a mapped file is stale.
 - **Off switch.** `commit_check: false` in `.claude/codebase-kg.local.md`. `SKIP_KG` does not reach it:
   a direct hook passes no environment.
+
+## Requirement reports in the git hooks
+
+The git hooks report on the graph's requirements (`SCHEMA.md` §14.8). The SessionStart hook does too;
+see "The suspect requirement links line". All three reports are advisory and never block. They check
+only local (`node`) links, because the hooks open no peer graph. The pre-push hook and the push gate
+still block only on drifted mapped files. A graph without requirement tables (schema v3 or v4) gets no
+report.
+
+### pre-commit
+
+After the drift report and the standing line, `git-hooks/kg_pre_commit.py` lists the requirements on
+the staged files. It prints to stderr this header:
+
+```
+[codebase-kg] Requirements on staged files (kg_requirement shows each):
+```
+
+Then it prints one line for each staged path whose nodes have requirement links, including deleted and
+renamed files:
+
+```
+[codebase-kg]   <path>: <ID> (<title>), ...
+```
+
+It prints nothing when no staged path has a requirement link. The exit status stays 0.
+
+### pre-push
+
+`git-hooks/kg_pre_push.py` counts the suspect links against the pushed tips. When the count is above
+zero, it prints this line to stderr:
+
+```
+[codebase-kg] N requirement links are suspect; kg_requirement shows them
+```
+
+The line never changes the exit code.
 
 ## The unwired-clone notice (SessionStart)
 
@@ -376,6 +413,21 @@ because of this.
 `compact` is left out on purpose: both `SessionStart` hooks run on `startup|resume|clear` only. A compact
 does not stop the server or drop the session registration, so running the hooks again would only
 repeat work and could repeat the notice.
+
+### The suspect requirement links line
+
+When the graph has suspect local requirement links, the same hook adds this line to its
+`systemMessage`:
+
+```
+N requirement links are suspect; kg_requirement shows them
+```
+
+The hook compares each link against the files in the working tree. It prints the line whether or not
+the clone is wired. It is silent for a graph without requirement tables (schema v3 or v4) and for a
+graph with no suspect link. The digests share the 8 s budget with the git calls. When the budget runs
+out, the hook stays silent instead of printing a partial count. The line is advisory, and an error
+drops it without stopping the session. The check covers only local (`node`) links.
 
 ### The platform hint
 

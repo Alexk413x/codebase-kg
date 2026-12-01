@@ -6,7 +6,8 @@ a hook names it, a model never sees it. It finds the commits the command made,
 compares the files they changed with the graph, and returns the hook's JSON as
 text: `additionalContext` that lists source no node covers, deleted source the
 graph still anchors on, and mapped source that changed since the graph was
-updated. It is advisory. Any failure answers `{}`, so the hook never blocks.
+updated. It also lists the requirements the committed files serve. It is
+advisory. Any failure answers `{}`, so the hook never blocks.
 
 The hook runs after the command because an agent stages and commits in one
 command (`git add -A && git commit`, `git commit -am`), and a hook that runs
@@ -203,10 +204,13 @@ def _block(lines: list[str], heading: str, marker: str, files: list[str]) -> Non
         lines.append(f"  ... and {len(files) - LIST_CAP} more")
 
 
+def _what(commits: list[str]) -> str:
+    return f"commit {commits[0][:9]}" if len(commits) == 1 else f"the last {len(commits)} commits"
+
+
 def message(findings: Any, graph_rel: str, commits: list[str]) -> str:
     """The context the agent reads: what the commits left out of the graph and what to do next."""
-    what = f"commit {commits[0][:9]}" if len(commits) == 1 else f"the last {len(commits)} commits"
-    lines = [f"codebase-kg: {what} changed code that {graph_rel} does not describe yet."]
+    lines = [f"codebase-kg: {_what(commits)} changed code that {graph_rel} does not describe yet."]
     _block(lines, "Deleted files the graph still anchors on:", "-", findings.deleted)
     _block(lines, "Source files no node covers:", "+", findings.unmapped)
     _block(lines, "Mapped files changed since the graph was updated:", "~", findings.drifted)
@@ -215,6 +219,26 @@ def message(findings: Any, graph_rel: str, commits: list[str]) -> str:
         "Do this without asking the user. This check is advisory and blocked nothing."
     )
     return "\n".join(lines)
+
+
+def _requirement_lines(checker: Any, db: Path, root: str, changed: list[tuple[str, str]]) -> list[str]:
+    """The requirements the changed files serve, one line per file, or nothing."""
+    # `_rel_to_root` returns a path outside `root` unchanged, where it can equal an anchor.
+    committed = {
+        checker._rel_to_root(rel, root): rel
+        for _, rel in changed
+        if not root or rel.startswith(root + "/")
+    }
+    found = checker.requirements_by_path(checker.read_requirement_links(db), committed)
+    if not found:
+        return []
+    lines = ["Requirements on committed files (kg_requirement shows each):"]
+    for key in sorted(found)[:LIST_CAP]:
+        named = ", ".join(f"{req_id} ({title})" for req_id, title in found[key])
+        lines.append(f"  {committed[key]}: {named}")
+    if len(found) > LIST_CAP:
+        lines.append(f"  ... and {len(found) - LIST_CAP} more")
+    return lines
 
 
 def _check_repo(checker: Any, directory: Path, now: float) -> str | None:
@@ -258,7 +282,16 @@ def _findings_message(checker: Any, repo: Path, commits: list[str], base: str | 
     findings = checker.analyze(
         changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt, graph.baselines, current,
     )
-    return message(findings, graph_rel, commits) if any(findings) else None
+    drift = message(findings, graph_rel, commits) if any(findings) else None
+    try:
+        served = _requirement_lines(checker, repo / graph_rel, root, changed)
+    except Exception:
+        logger.exception("requirement list failed")
+        return drift
+    if not served:
+        return drift
+    lead = drift or f"codebase-kg: {_what(commits)} touched files that serve requirements."
+    return "\n".join([lead, *served])
 
 
 def check(command: str, cwd: str, now: float | None = None) -> str | None:

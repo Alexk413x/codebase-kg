@@ -16,7 +16,9 @@ These tests are that comment, made executable.
 
 from __future__ import annotations
 
+import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import cast
 
@@ -28,7 +30,9 @@ sys.path.insert(0, str(ROOT / "hooks"))
 
 import _config
 import kg_pre_push
-from codebase_kg import writer
+from codebase_kg import requirement_tools, schema, staleness, upgrade, writer
+from codebase_kg.models import Anchor, Meta, Node, Requirement, RequirementLink
+from codebase_kg.store import CodeGraph
 
 # DEFAULTS is dict[str, object]; the extension list is the one entry
 # tests need as a real list.
@@ -342,6 +346,307 @@ def test_both_copies_split_the_same_way(
 
     assert staleness.classify(["a.kt"], baselines, current) == expected
     assert kg_pre_push.classify(["a.kt"], baselines, current) == expected
+
+
+@pytest.mark.parametrize("name", ["_framed_sha", "fingerprint", "link_state"])
+def test_requirement_helpers_are_textually_identical(name: str) -> None:
+    import inspect
+
+    assert _body(inspect.getsource(getattr(staleness, name))) == _body(
+        inspect.getsource(getattr(kg_pre_push, name))
+    ), f"{name} has drifted"
+
+
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+SHA_C = "c" * 64
+
+FINGERPRINT_CASES = {
+    "no-digests": ("The total is exact.", "The total test passes.", {}),
+    "empty-acceptance": ("The total is exact.", "", {"add.py": SHA_A}),
+    "unicode": (
+        "Le total reste égal à la somme — 合計 \U0001f600",
+        "Prüfung läuft",
+        {"módulo/ñ.py": SHA_A, "z.py": SHA_B, "日本.py": SHA_C},
+    ),
+    "unsorted": (
+        "The total is exact.",
+        "The total test passes.",
+        {"z.py": SHA_A, "a.py": SHA_B, "m/b.py": SHA_C, "B.py": SHA_A},
+    ),
+    "framing-lookalikes": ("11:requirement", "3:abc\n0:", {"1:a": SHA_A}),
+}
+
+
+@pytest.mark.parametrize(
+    "requirement, acceptance, digests",
+    list(FINGERPRINT_CASES.values()),
+    ids=list(FINGERPRINT_CASES),
+)
+def test_both_copies_compute_the_same_fingerprint(
+    requirement: str, acceptance: str, digests: dict[str, str]
+) -> None:
+    expected = staleness.fingerprint(requirement, acceptance, digests)
+    reordered = dict(reversed(list(digests.items())))
+
+    assert kg_pre_push.fingerprint(requirement, acceptance, digests) == expected
+    assert kg_pre_push.fingerprint(requirement, acceptance, reordered) == expected
+
+
+@pytest.mark.parametrize(
+    "tree, blob",
+    [
+        (b"one\r\ntwo\r\n", b"one\ntwo\n"),
+        (b"one\ntwo\n", b"one\r\ntwo\r\n"),
+    ],
+    ids=["crlf-tree", "lf-tree"],
+)
+def test_line_endings_do_not_split_the_fingerprints(
+    tmp_path: Path, tree: bytes, blob: bytes
+) -> None:
+    (tmp_path / "a.py").write_bytes(tree)
+    package = staleness.digest_tree(["a.py"], tmp_path)
+    hook = {"a.py": kg_pre_push.content_sha(blob)}
+
+    assert kg_pre_push.fingerprint("Rule.", "Proof.", hook) == staleness.fingerprint(
+        "Rule.", "Proof.", package
+    )
+
+
+@pytest.mark.parametrize(
+    "stored, current, expected",
+    [
+        (None, None, "unconfirmed"),
+        (None, SHA_A, "unconfirmed"),
+        (SHA_A, None, "unverifiable"),
+        (SHA_A, SHA_A, "confirmed"),
+        (SHA_A, SHA_B, "suspect"),
+    ],
+)
+def test_both_copies_give_the_same_link_state(
+    stored: str | None, current: str | None, expected: str
+) -> None:
+    assert staleness.link_state(stored, current) == expected
+    assert kg_pre_push.link_state(stored, current) == expected
+
+
+SOURCES = {
+    "a.py": b"def one():\r\n    return 1\r\n",
+    "pkg/b.py": b"two = 2\n",
+    "módulo.py": b"three = 3\n",
+    "c.py": b"four = 4\n",
+}
+UNICODE_RULE = "La somme reste égale — 合計."
+ABSENT_PEER = "../../absent/knowledge/code_graph.db"
+NODE_ANCHORS = {
+    "anchored": [
+        Anchor("pkg/b.py"),
+        Anchor("a.py", "one"),
+        Anchor("a.py", "two"),
+        Anchor("módulo.py"),
+    ],
+    "bare": [],
+    "gone": [Anchor("c.py"), Anchor("missing.py")],
+    "ghost": [],
+}
+
+
+def _confirmed_now(base: Path, node_id: str) -> str:
+    """The current fingerprint of a link from the `UNICODE_RULE` requirement to `node_id`."""
+    paths = {anchor.path for anchor in NODE_ANCHORS[node_id]}
+    digests = staleness.anchored_digests(base, paths)
+    assert digests is not None
+    return staleness.fingerprint(UNICODE_RULE, "", digests)
+
+
+def _link(
+    node_id: str | None = None,
+    fingerprint: str | None = None,
+    kind: str = "implemented-by",
+    target: str | None = None,
+) -> RequirementLink:
+    return RequirementLink(
+        kind=kind,
+        node_id=node_id,
+        target=target,
+        fingerprint=fingerprint,
+        cleared_reason="read the code" if fingerprint else "",
+    )
+
+
+def _requirement(
+    req_id: str,
+    links: list[RequirementLink],
+    text: str = "The total is exact.",
+    acceptance: str = "A test passes.",
+) -> Requirement:
+    return Requirement(
+        id=req_id,
+        title=f"Rule {req_id}",
+        requirement=text,
+        acceptance=acceptance,
+        origin="stated",
+        links=links,
+    )
+
+
+def _requirements(base: Path) -> list[Requirement]:
+    confirmed = [
+        _link("anchored", _confirmed_now(base, "anchored")),
+        _link("bare", _confirmed_now(base, "bare")),
+        _link("gone", SHA_A),
+        _link("ghost", SHA_A),
+        _link(target=f"{ABSENT_PEER}#thing", fingerprint=SHA_A),
+    ]
+    return [
+        _requirement("R-1", confirmed, text=UNICODE_RULE, acceptance=""),
+        _requirement(
+            "R-2",
+            [_link("anchored", SHA_B), _link("bare", SHA_B), _link("gone"), _link("ghost")],
+        ),
+        _requirement(
+            "R-3",
+            [_link("anchored"), _link("anchored", SHA_C, "tested-by"), _link("bare")],
+        ),
+        _requirement("R-4", []),
+        _requirement("R-5", [_link(target=f"{ABSENT_PEER}#x", kind="tested-by")]),
+    ]
+
+
+def _requirement_graph(base: Path) -> Path:
+    """A v5 graph whose links reach every local link state, with its sources under `base`."""
+    for rel, data in SOURCES.items():
+        source = base / rel
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(data)
+
+    nodes = [
+        Node(id=i, kind="module", description=f"Computes {i} values.", anchors=a)
+        for i, a in NODE_ANCHORS.items()
+    ]
+    db = base / "knowledge" / "code_graph.db"
+    writer.build(
+        db,
+        Meta(codebase="here", generated="2026-01-01"),
+        nodes,
+        requirements=_requirements(base),
+    )
+
+    # `writer.build` refuses a link to a missing node, so the node is removed afterwards.
+    _execute(db, f"DELETE FROM {schema.NODE_TABLE} WHERE id = 'ghost'")
+    return db
+
+
+def _execute(db: Path, statement: str) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        with conn:
+            assert conn.execute(statement).rowcount > 0
+    finally:
+        conn.close()
+
+
+EXPECTED_STATES = Counter(
+    [
+        ("R-1", "anchored", "confirmed"),
+        ("R-1", "bare", "confirmed"),
+        ("R-1", "gone", "unverifiable"),
+        ("R-1", "ghost", "unverifiable"),
+        ("R-2", "anchored", "suspect"),
+        ("R-2", "bare", "suspect"),
+        ("R-2", "gone", "unconfirmed"),
+        ("R-2", "ghost", "unverifiable"),
+        ("R-3", "anchored", "unconfirmed"),
+        ("R-3", "anchored", "suspect"),
+        ("R-3", "bare", "unconfirmed"),
+    ]
+)
+
+
+def _hook_view(
+    db: Path, base: Path
+) -> tuple[list[kg_pre_push.RequirementLink], dict[str, str]]:
+    links = kg_pre_push.read_requirement_links(db)
+    digests = {
+        path: kg_pre_push.content_sha((base / path).read_bytes())
+        for path in kg_pre_push.link_paths(links)
+        if (base / path).is_file()
+    }
+    return links, digests
+
+
+def _hook_states(db: Path, base: Path) -> Counter[tuple[str, str, str]]:
+    links, digests = _hook_view(db, base)
+    return Counter(
+        (link.requirement_id, link.node_id, state)
+        for link, state in kg_pre_push.link_states(links, digests)
+    )
+
+
+def _package_states(db: Path, base: Path) -> Counter[tuple[str, str | None, str]]:
+    report = staleness.local_link_states(upgrade.read_graph(db), base)
+    return Counter(
+        (req_id, link.node_id, state)
+        for req_id, rows in report.items()
+        for link, state in rows
+    )
+
+
+def _assert_suspect_counts_agree(db: Path, base: Path, expected: int) -> None:
+    graph = CodeGraph(db)
+    try:
+        stats = requirement_tools.requirement_stats(graph, source_base=base)
+    finally:
+        graph.close()
+    package = sum(n for (_, _, state), n in _package_states(db, base).items() if state == "suspect")
+
+    assert kg_pre_push.suspect_count(*_hook_view(db, base)) == expected
+    assert package == expected
+    assert stats["by_link_state"]["suspect"] == expected
+
+
+def test_both_copies_give_the_same_state_for_every_link_in_a_graph(tmp_path: Path) -> None:
+    db = _requirement_graph(tmp_path)
+
+    assert _package_states(db, tmp_path) == EXPECTED_STATES
+    assert _hook_states(db, tmp_path) == EXPECTED_STATES
+
+
+def test_both_copies_normalize_a_hand_written_anchor_path(tmp_path: Path) -> None:
+    db = _requirement_graph(tmp_path)
+    _execute(db, "UPDATE anchor SET path = './pkg//b.py' WHERE path = 'pkg/b.py'")
+
+    assert _package_states(db, tmp_path) == EXPECTED_STATES
+    assert _hook_states(db, tmp_path) == EXPECTED_STATES
+
+
+def test_the_hook_suspect_count_is_the_package_suspect_count(tmp_path: Path) -> None:
+    db = _requirement_graph(tmp_path)
+
+    _assert_suspect_counts_agree(db, tmp_path, 3)
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ({"a.py": b"def one():\n    return 1\n"}, 3),
+        ({"a.py": b"def one():\n    return 100\n"}, 4),
+        ({"módulo.py": None}, 1),
+    ],
+    ids=["line-endings-only", "edited", "deleted"],
+)
+def test_both_copies_follow_a_source_change_alike(
+    tmp_path: Path, change: dict[str, bytes | None], expected: int
+) -> None:
+    db = _requirement_graph(tmp_path)
+    for rel, data in change.items():
+        if data is None:
+            (tmp_path / rel).unlink()
+        else:
+            (tmp_path / rel).write_bytes(data)
+
+    assert _hook_states(db, tmp_path) == _package_states(db, tmp_path)
+    _assert_suspect_counts_agree(db, tmp_path, expected)
 
 
 # --- the hooks' copy of the coverage helpers ----------------------------------

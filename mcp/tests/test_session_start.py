@@ -13,18 +13,23 @@ that made a different choice is a nag, and gets turned off.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
-from codebase_kg.models import Anchor, Meta, Node
-from codebase_kg.writer import build
+from codebase_kg.models import Anchor, Meta, Node, Requirement, RequirementLink
+from codebase_kg.staleness import fingerprint
+from codebase_kg.writer import build, content_sha
 
-HOOKS = Path(__file__).resolve().parent.parent.parent / "hooks"
-GIT_HOOKS = Path(__file__).resolve().parent.parent.parent / "git-hooks"
+PLUGIN = Path(__file__).resolve().parent.parent.parent
+HOOKS = PLUGIN / "hooks"
+GIT_HOOKS = PLUGIN / "git-hooks"
 sys.path.insert(0, str(HOOKS))
 
 import kg_session_start as hook
@@ -481,3 +486,288 @@ def test_the_mount_table_names_the_windows_drive_that_holds_a_project(tmp_path: 
     assert hook.windows_mount(Path("/mnt/cache/repo"), table) is None
     assert hook.windows_mount(Path("/mnt/c/linux/repo"), table) is None
     assert hook.windows_mount(Path("/mnt/c/repo"), tmp_path / "absent") is None
+
+
+RULE = "The app keeps its data."
+PROOF = "A restart reads the same data."
+ONE_SUSPECT = "1 requirement links are suspect; kg_requirement shows them"
+TWO_SUSPECT = "2 requirement links are suspect; kg_requirement shows them"
+
+
+def _code(name: str) -> bytes:
+    return f"{name} = 1\n".encode()
+
+
+def _link(
+    node: str, *, kind: str = "implemented-by", rule: str = RULE, proof: str = PROOF
+) -> RequirementLink:
+    digests = {f"{node}.py": content_sha(_code(node))}
+    return RequirementLink(
+        kind, node_id=node, fingerprint=fingerprint(rule, proof, digests), cleared_reason="read"
+    )
+
+
+def _rule(links: list[RequirementLink], ident: str = "R-1", text: str = RULE) -> Requirement:
+    return Requirement(
+        id=ident, title="Data is kept", requirement=text, acceptance=PROOF, origin="stated",
+        links=links,
+    )
+
+
+def _requirements(
+    repo: Path,
+    requirements: list[Requirement],
+    *,
+    version: int | None = None,
+    root: str = "src",
+) -> Path:
+    source = repo / root
+    source.mkdir(parents=True, exist_ok=True)
+    for name in "abc":
+        (source / f"{name}.py").write_bytes(_code(name))
+    (repo / "knowledge").mkdir(parents=True, exist_ok=True)
+    build(
+        repo / "knowledge" / "code_graph.db",
+        Meta(codebase="t", root=root, generated="2026-08-01"),
+        [Node(id=n, kind="Domain", description="A node.", anchors=[Anchor(f"{n}.py", n)],
+              edges=[], section="S") for n in "abc"],
+        requirements=requirements,
+        version=version,
+    )
+    return source
+
+
+def _change(source: Path, *names: str) -> None:
+    for name in names:
+        (source / f"{name}.py").write_bytes(b"changed = 2\n")
+
+
+def _run_main(repo: Path, monkeypatch: pytest.MonkeyPatch,
+              capsys: pytest.CaptureFixture[str]) -> str:
+    monkeypatch.setenv(hook.PLATFORM_HINT_ENV, "off")
+    monkeypatch.setattr(sys, "argv", ["kg_session_start.py"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(repo)})))
+    hook.main()
+    out = capsys.readouterr().out
+    return json.loads(out)["systemMessage"] if out else ""
+
+
+def test_a_changed_file_is_counted_for_every_link_to_it(repo: Path) -> None:
+    source = _requirements(repo, [
+        _rule([_link("a"), _link("b", kind="tested-by")]),
+        _rule([_link("a")], "R-2"),
+    ])
+    _change(source, "a")
+    assert hook.requirement_line(repo) == TWO_SUSPECT
+
+
+def test_a_changed_requirement_text_makes_the_link_suspect(repo: Path) -> None:
+    _requirements(repo, [_rule([_link("a", rule="The old text.")])])
+    assert hook.requirement_line(repo) == ONE_SUSPECT
+
+
+def test_a_wired_clone_still_gets_the_requirement_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a")])]), "a")
+    _wire(repo, "uvx --quiet --from x codebase-kg-export")
+    assert hook.advice(repo) is None
+    assert _run_main(repo, monkeypatch, capsys) == ONE_SUSPECT
+
+
+def test_the_requirement_line_follows_the_wiring_advice(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a"), _link("b")])]), "a", "b")
+    wiring = hook.advice(repo)
+    assert wiring is not None
+    assert _run_main(repo, monkeypatch, capsys) == f"{wiring}\n{TWO_SUSPECT}"
+
+
+def test_the_line_needs_no_git_work_tree(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    _change(_requirements(plain, [_rule([_link("a")])]), "a")
+    assert hook.requirement_line(plain) == ONE_SUSPECT
+
+
+@pytest.mark.parametrize(
+    ("requirements", "version"),
+    [
+        ([_rule([_link("a"), RequirementLink("tested-by", node_id="b")])], None),
+        ([_rule([RequirementLink("implemented-by", target="../x/code_graph.db#n")])], None),
+        ([_rule([])], None),
+        ([], None),
+        ([], 4),
+        ([], 3),
+    ],
+    ids=["confirmed-and-unconfirmed", "target-only", "unlinked", "no-requirements", "v4", "v3"],
+)
+def test_a_graph_without_suspect_links_adds_nothing(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    requirements: list[Requirement],
+    version: int | None,
+) -> None:
+    _requirements(repo, requirements, version=version)
+    wiring = hook.advice(repo)
+    assert wiring is not None
+    assert hook.requirement_line(repo) is None
+    assert _run_main(repo, monkeypatch, capsys) == wiring
+
+
+def test_a_checkout_with_other_line_endings_stays_confirmed(repo: Path) -> None:
+    source = _requirements(repo, [_rule([_link("a")])])
+    (source / "a.py").write_bytes(_code("a").replace(b"\n", b"\r\n"))
+    assert hook.requirement_line(repo) is None
+
+
+def test_a_missing_source_file_is_not_suspect(repo: Path) -> None:
+    source = _requirements(repo, [_rule([_link("a"), _link("b")])])
+    (source / "a.py").unlink()
+    assert hook.requirement_line(repo) is None
+    _change(source, "b")
+    assert hook.requirement_line(repo) == ONE_SUSPECT
+
+
+def test_a_file_that_cannot_be_read_is_left_out_of_the_count(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _requirements(repo, [_rule([_link("a"), _link("b")])])
+    _change(source, "a", "b")
+    read = Path.read_bytes
+
+    def refuse(path: Path) -> bytes:
+        if path.name == "a.py":
+            raise PermissionError(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    assert hook.requirement_line(repo) == ONE_SUSPECT
+
+
+@pytest.mark.parametrize("root", ["", "app/src"])
+def test_anchors_resolve_from_the_graph_root(repo: Path, root: str) -> None:
+    source = _requirements(repo, [_rule([_link("a")])], root=root)
+    assert hook.requirement_line(repo) is None
+    _change(source, "a")
+    assert hook.requirement_line(repo) == ONE_SUSPECT
+
+
+def test_a_configured_root_wins_over_the_graph_root(repo: Path) -> None:
+    _requirements(repo, [_rule([_link("a")])])
+    (repo / "lib").mkdir()
+    (repo / "lib" / "a.py").write_bytes(b"changed = 2\n")
+    local = repo / ".claude" / "codebase-kg.local.md"
+    local.parent.mkdir()
+    local.write_text("---\nroot: lib\n---\n", encoding="utf-8")
+    assert hook.requirement_line(repo) == ONE_SUSPECT
+
+
+def test_only_the_files_of_linked_nodes_are_digested(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _requirements(repo, [_rule([_link("a"), _link("b")]), _rule([_link("a")], "R-2")])
+    seen: list[bytes] = []
+    checker = hook._load_checker()
+    digest = checker.content_sha
+    monkeypatch.setattr(checker, "content_sha", lambda data: seen.append(data) or digest(data))
+    monkeypatch.setattr(hook, "_load_checker", lambda: checker)
+    assert hook.requirement_line(repo) is None
+    assert sorted(seen) == [_code("a"), _code("b")]
+
+
+def test_no_graph_gives_no_requirement_line(tmp_path: Path) -> None:
+    assert hook.requirement_line(tmp_path) is None
+
+
+def test_a_graph_that_is_not_a_database_gives_no_requirement_line(repo: Path) -> None:
+    (repo / "knowledge" / "code_graph.db").write_bytes(b"not a database")
+    assert hook.requirement_line(repo) is None
+
+
+def test_a_spent_budget_skips_the_requirement_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a")])]), "a")
+    monkeypatch.setattr(hook, "_deadline", hook.time.monotonic() - 1)
+    monkeypatch.setattr(hook, "_load_checker", lambda: pytest.fail("the checker was loaded"))
+    assert hook.requirement_line(repo) is None
+
+
+def test_a_deadline_that_passes_while_digesting_gives_no_partial_count(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a"), _link("b")])]), "a", "b")
+    clock = [1000.0]
+    digested: list[bytes] = []
+    checker = hook._load_checker()
+    digest = checker.content_sha
+
+    def slow(data: bytes) -> str:
+        digested.append(data)
+        clock[0] += hook.HOOK_BUDGET
+        return digest(data)
+
+    monkeypatch.setattr(checker, "content_sha", slow)
+    monkeypatch.setattr(hook, "_load_checker", lambda: checker)
+    monkeypatch.setattr(hook.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(hook, "_deadline", clock[0] + hook.HOOK_BUDGET)
+    assert hook.requirement_line(repo) is None
+    assert len(digested) == 1
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("gone"), SyntaxError("bad"), AttributeError("missing"), RuntimeError("x")]
+)
+def test_a_checker_failure_keeps_the_other_lines(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a")])]), "a")
+
+    def broken() -> ModuleType:
+        raise error
+
+    monkeypatch.setattr(hook, "_load_checker", broken)
+    wiring = hook.advice(repo)
+    assert wiring is not None
+    assert hook.requirement_line(repo) is None
+    assert _run_main(repo, monkeypatch, capsys) == wiring
+
+
+def test_skip_kg_silences_the_requirement_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a")])]), "a")
+    monkeypatch.setenv("SKIP_KG", "1")
+    assert _run_main(repo, monkeypatch, capsys) == ""
+
+
+def test_running_the_hook_writes_no_bytecode_beside_the_checker(
+    repo: Path, tmp_path: Path
+) -> None:
+    _change(_requirements(repo, [_rule([_link("a")])]), "a")
+    plugin = tmp_path / "plugin"
+    for folder in ("hooks", "git-hooks"):
+        shutil.copytree(PLUGIN / folder, plugin / folder,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    unset = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "CLAUDE_PROJECT_DIR", "SKIP_KG")
+    env = {k: v for k, v in os.environ.items() if k not in unset}
+    proc = subprocess.run(
+        [sys.executable, str(plugin / "hooks" / "kg_session_start.py")],
+        input=json.dumps({"cwd": str(repo)}),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={**env, hook.PLATFORM_HINT_ENV: "off"},
+    )
+    assert ONE_SUSPECT in json.loads(proc.stdout)["systemMessage"].splitlines()
+    assert not (plugin / "git-hooks" / "__pycache__").exists()
+
+
+def test_schema_5_names_its_first_release() -> None:
+    assert hook.SCHEMA_SINCE[5] == "0.19.0"
