@@ -355,6 +355,22 @@ def test_a_staged_file_lists_every_requirement_on_it(
     ]
 
 
+def test_a_title_with_an_escape_sequence_and_a_newline_prints_as_one_plain_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rebuild(
+        repo,
+        [_node("known", "ui/Known.kt")],
+        [_requirement("REQ-1", "Red \x1b[31m title\nsecond line", "known")],
+    )
+    _stage(repo, "src/ui/Known.kt")
+    err = _run_commit_hook(repo, monkeypatch)
+    assert "\x1b" not in err
+    assert _requirement_lines(err) == [
+        "[codebase-kg]   src/ui/Known.kt: REQ-1 (Red ?[31m title?second line)"
+    ]
+
+
 def test_only_staged_files_with_a_linked_node_are_listed_sorted_by_path(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
