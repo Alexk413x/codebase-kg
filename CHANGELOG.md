@@ -2,6 +2,14 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## [0.19.2] — 2026-12-02 — A code span between two words no longer reads as a history phrase
+
+### Fixed
+
+- The text cleaner refused a sentence whose words on each side of a code span form a history
+  phrase, such as "named `<host>.keyboard` from the description". 0.19.1 replaced the span with a
+  space, which joined the two words. A build refused the whole document for one such row.
+
 ## [0.19.1] — 2026-12-02 — File names and dates in code spans are accepted, and the commit check masks unprintable text
 
 ### Fixed

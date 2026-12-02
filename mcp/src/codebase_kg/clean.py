@@ -66,6 +66,9 @@ _HISTORY = re.compile(
 # Inline code span: a backtick up to the next backtick. It names a file, test or
 # symbol, so the date and history checks skip it. An unpaired backtick matches nothing.
 _CODE_SPAN = re.compile(r"`[^`]*`")
+# Stands in for a removed code span. Not whitespace: the words on each side of a span
+# are not adjacent, and a history pattern such as `named\s+from` must not join them.
+_SPAN_MARK = "\x00"
 
 # Sentence split that keeps abbreviations and decimals intact well enough for
 # prose repair. Splits on . ! ? followed by whitespace + a capital or backtick.
@@ -99,7 +102,7 @@ def _length_problems(text: str) -> list[str]:
 
 def _content_problems(text: str, known_ids: Collection[str]) -> list[str]:
     issues: list[str] = []
-    prose = _CODE_SPAN.sub(" ", text)
+    prose = _CODE_SPAN.sub(_SPAN_MARK, text)
     for hits, label in (
         (_ticket_refs(text, known_ids), "ticket refs (belongs in git/tracker)"),
         (set(_DATE.findall(prose)), "dates (belongs in git)"),
