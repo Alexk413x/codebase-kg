@@ -553,6 +553,15 @@ def requirements_by_path(
     return {path: sorted(served[path]) for path in paths if path in served}
 
 
+TITLE_CAP = 120
+
+
+def _printable(text: str, cap: int | None = None) -> str:
+    """`text` with every non-printable character replaced by `?`, cut to `cap` characters."""
+    clean = "".join(ch if ch.isprintable() else "?" for ch in text)
+    return clean if cap is None else clean[:cap]
+
+
 def requirements_on_changed(
     db: Path, root: str, changed: list[tuple[str, str]]
 ) -> list[tuple[str, str]]:
@@ -565,7 +574,12 @@ def requirements_on_changed(
     }
     found = requirements_by_path(read_requirement_links(db), keyed)
     return [
-        (keyed[key], ", ".join(f"{req_id} ({title})" for req_id, title in found[key]))
+        (
+            keyed[key],
+            ", ".join(
+                f"{_printable(req_id)} ({_printable(title, TITLE_CAP)})" for req_id, title in found[key]
+            ),
+        )
         for key in sorted(found)
     ]
 

@@ -63,6 +63,10 @@ _HISTORY = re.compile(
     r")"
 )
 
+# Inline code span: a backtick up to the next backtick. It names a file, test or
+# symbol, so the date and history checks skip it. An unpaired backtick matches nothing.
+_CODE_SPAN = re.compile(r"`[^`]*`")
+
 # Sentence split that keeps abbreviations and decimals intact well enough for
 # prose repair. Splits on . ! ? followed by whitespace + a capital or backtick.
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[`A-Z*])")
@@ -95,10 +99,11 @@ def _length_problems(text: str) -> list[str]:
 
 def _content_problems(text: str, known_ids: Collection[str]) -> list[str]:
     issues: list[str] = []
+    prose = _CODE_SPAN.sub(" ", text)
     for hits, label in (
         (_ticket_refs(text, known_ids), "ticket refs (belongs in git/tracker)"),
-        (set(_DATE.findall(text)), "dates (belongs in git)"),
-        ({m.lower() for m in _HISTORY.findall(text)}, "change narrative (belongs in git)"),
+        (set(_DATE.findall(prose)), "dates (belongs in git)"),
+        ({m.lower() for m in _HISTORY.findall(prose)}, "change narrative (belongs in git)"),
     ):
         if hits:
             issues.append(f"{label}: " + ", ".join(sorted(hits)))

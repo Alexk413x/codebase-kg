@@ -693,6 +693,33 @@ def test_requirements_on_changed_names_each_changed_file_and_skips_the_rest(
     assert g.requirements_on_changed(db, "src", []) == []
 
 
+def test_requirements_on_changed_masks_unprintable_characters_and_caps_the_title(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "code_graph.db"
+    hostile = Requirement(
+        id="R-1",
+        title="Red \x1b[31m line\nbreak " + "x" * 200,
+        requirement="Must hold.",
+        origin="stated",
+        links=[ModelLink("implemented-by", node_id="a")],
+    )
+    build(
+        db,
+        Meta(codebase="x", root="src", generated="2026-07-30"),
+        [Node(id="a", kind="K", anchors=[Anchor("a.kt", "A")])],
+        requirements=[hostile],
+    )
+
+    [(rel, named)] = g.requirements_on_changed(db, "src", [("M", "src/a.kt")])
+
+    assert rel == "src/a.kt"
+    assert named.startswith("R-1 (Red ?[31m line?break xxx")
+    assert named.endswith(")")
+    assert len(named) == len("R-1 ()") + g.TITLE_CAP
+    assert named.isprintable()
+
+
 # --- pre-push end to end -----------------------------------------------------
 SUSPECT_LINE = "[codebase-kg] 1 requirement links are suspect; kg_requirement shows them\n"
 ORIGINAL = "class Known { fun a() {} }\n"

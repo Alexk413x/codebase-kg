@@ -89,7 +89,8 @@ for a worked iOS↔Android slice.
 
 **`description` is one short line — what it is and what it does.** It carries no ticket ids, no
 dates and no account of what changed; that content duplicates git and is the whole reason the
-previous Markdown format needed constant tending. The builder rejects all three.
+previous Markdown format needed constant tending. The builder rejects all three. Dates and change
+narrative inside a backtick code span are not checked, because a code span names a file, test or symbol.
 
 ### Requirements and known issues
 

@@ -25,6 +25,46 @@ def test_clean_description_has_no_problems() -> None:
 def test_problems_flags_each_violation(text: str, expect: str) -> None:
     assert any(expect in p for p in clean.problems(text))
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Guarded by `mcp-kg/tests/regression/test_x.py::test_x`.",
+        "Pinned by `tests/2026-07-12/test_it.py` and `docs/no longer.md`.",
+    ],
+)
+def test_problems_ignores_dates_and_history_inside_a_code_span(text: str) -> None:
+    assert clean.problems(text) == []
+
+
+@pytest.mark.parametrize(
+    "text, expect",
+    [
+        ("Guarded by a regression test.", "change narrative"),
+        ("Guarded by `test_x` after a regression.", "change narrative"),
+        ("Set on 2026-07-12 in `config.py`.", "dates"),
+    ],
+)
+def test_problems_still_flags_dates_and_history_outside_a_code_span(
+    text: str, expect: str
+) -> None:
+    assert [reason for reason in clean.problems(text) if expect in reason]
+
+
+def test_problems_still_flags_a_ticket_inside_a_code_span() -> None:
+    reasons = clean.problems("Tracked by `ACME-431`.")
+    assert reasons == ["ticket refs (belongs in git/tracker): ACME-431"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Quotes a ` then used to retry.",
+        "A `span` closes, then a stray ` and no longer retries.",
+    ],
+)
+def test_problems_an_unpaired_backtick_hides_nothing(text: str) -> None:
+    assert [reason for reason in clean.problems(text) if "change narrative" in reason]
+
 
 def test_lowercase_dash_number_is_not_a_ticket() -> None:
     # `utf-8`, `media3-session` and friends must not read as tracker ids.
