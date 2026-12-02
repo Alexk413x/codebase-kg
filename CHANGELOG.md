@@ -2,6 +2,18 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## [Unreleased]
+
+### Fixed
+
+- The text cleaner no longer refuses a file, test or symbol name that holds a history word or a
+  date. Dates and change narrative inside a backtick code span are not checked, so a requirement
+  can cite `tests/regression/test_feed.py`. The rule covers node descriptions, requirement text
+  and known-issue symptoms. Ticket ids inside a code span are still refused.
+- The `pre-commit` git hook and Claude Code's commit check replace every non-printable character in
+  a listed requirement id or title with `?` and cut a title at 120 characters. A title from the
+  graph can no longer send an escape sequence or a line break to the terminal.
+
 ## [0.19.0] — 2026-11-30 — Requirements and known issues in the graph, reported when their code changes
 
 ### Added
