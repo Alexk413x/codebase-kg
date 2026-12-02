@@ -200,6 +200,8 @@ rots.
 `length(description) <= 240` is a CHECK constraint. The rest is enforced by the writer, which
 refuses to build a graph containing a violation and names the offending node. Both surfaces run the
 same rules (`mcp/src/codebase_kg/clean.py`), and `kg_validate` reports any that somehow got in.
+The dates and change-narrative checks skip text inside a backtick code span, because a code span
+names a file, test or symbol. Ticket ids are checked everywhere.
 
 ### 5.2 Good and bad
 
@@ -641,7 +643,10 @@ The cleaner (§5.1) runs on `title`, `requirement`, `acceptance`, `why` and `gap
 dates and change narrative in every column. It refuses ticket ids too, with one exception: a
 token that equals the id of a requirement in the same graph is a cross-reference, not a
 ticket. The match ignores `.` and `-` at either end of the token, so `RULE-66.` and
-`...RULE-66` cite `RULE-66`. `id` is not scanned.
+`...RULE-66` cite `RULE-66`. `id` is not scanned. Dates and change narrative inside a backtick
+code span are not checked, because a code span names a file, test or symbol. A span runs from a
+backtick to the next backtick, and an unpaired backtick starts none. Ticket ids inside a span are
+still refused.
 
 ### 14.3 Fingerprints and link states
 

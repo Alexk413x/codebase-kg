@@ -199,6 +199,21 @@ def test_dates_and_history_are_refused_in_every_column(
     _only(clean.requirement_problems(req, KNOWN), f"{column}: {expect}")
 
 
+@pytest.mark.parametrize("column", SCANNED)
+def test_a_code_span_hides_history_and_dates_but_not_tickets(column: str) -> None:
+    named = "`mcp-kg/tests/regression/test_x.py::test_x` on `2026-07-12`"
+    assert clean.requirement_problems(_requirement(**{column: f"Run {named}."}), KNOWN) == []
+    ticket = _requirement(**{column: "Run `ACME-431`."})
+    _only(clean.requirement_problems(ticket, KNOWN), f"{column}: ticket refs", "ACME-431")
+    prose = _requirement(**{column: "Run `test_x` after a regression."})
+    _only(clean.requirement_problems(prose, KNOWN), f"{column}: change narrative")
+
+
+def test_a_code_span_in_a_symptom_hides_history() -> None:
+    issue = _issue(symptom="Fails in `tests/regression/test_x.py`.")
+    assert clean.known_issue_problems(issue, KNOWN) == []
+
+
 def test_requirement_id_and_section_are_not_scanned() -> None:
     req = _requirement(id="ACME-431", section="ACME-431")
     assert clean.requirement_problems(req) == []
