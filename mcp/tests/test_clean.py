@@ -50,6 +50,18 @@ def test_problems_still_flags_dates_and_history_outside_a_code_span(
     assert [reason for reason in clean.problems(text) if expect in reason]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A field is named `<host>.keyboard~<field>` from the field's description.",
+        "The row was `x` removed by the caller's filter.",
+        "Each key added `y` in the listing is unique.",
+    ],
+)
+def test_problems_does_not_join_the_words_on_each_side_of_a_code_span(text: str) -> None:
+    assert clean.problems(text) == []
+
+
 def test_problems_still_flags_a_ticket_inside_a_code_span() -> None:
     reasons = clean.problems("Tracked by `ACME-431`.")
     assert reasons == ["ticket refs (belongs in git/tracker): ACME-431"]
