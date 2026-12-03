@@ -1,5 +1,5 @@
 {
   "name": "codebase-kg",
-  "version": "0.19.2",
+  "version": "0.19.3",
   "description": "Build, maintain, and query a per-repository code graph with Antigravity CLI."
 }

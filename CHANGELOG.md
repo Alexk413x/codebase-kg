@@ -2,6 +2,17 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## [0.19.3] — 2026-12-02 — The server and the CLI write a graph with the same bytes
+
+### Changed
+
+- With `uv` installed, the server runs on the interpreter that `uv run --no-project` runs
+  `kg_cli.py` on. SQLite lays a database file out differently from one version to the next, so a
+  graph the server wrote and a graph the CLI built from the same export differed in bytes when the
+  two ran on different Pythons. Without `uv`, the server runs on the shim's base interpreter, as
+  it did. `CODEBASE_KG_UV_PYTHON=0` keeps the base interpreter with `uv` installed. A running
+  server keeps its interpreter until it is restarted.
+
 ## [0.19.2] — 2026-12-02 — A code span between two words no longer reads as a history phrase
 
 ### Fixed

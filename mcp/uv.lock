@@ -259,7 +259,7 @@ wheels = [
 
 [[package]]
 name = "codebase-kg"
-version = "0.19.2"
+version = "0.19.3"
 source = { editable = "." }
 
 [package.dev-dependencies]
