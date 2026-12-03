@@ -32,9 +32,11 @@ start does not make it start a second server. `CODEBASE_KG_SHARED=0` goes
 straight to the private server. `CODEBASE_KG_CACHE_DIR` moves the state, lock and
 log files.
 
-Every server, shared or private, is the base interpreter running `daemon.py`
-from this checkout's `src` with `-I -S` (`server_command`). The server imports
-only the standard library, so there is no venv to build and nothing to install.
+Every server, shared or private, is one interpreter running `daemon.py` from this
+checkout's `src` with `-I -S` (`server_command`). That interpreter is the one `uv` runs
+`kg_cli.py` on when `uv` is installed, and the shim's base interpreter otherwise
+(`server_python`); `CODEBASE_KG_UV_PYTHON=0` always takes the base interpreter. The server imports only the standard library, so there is no venv to
+build and nothing to install.
 
 Claude Code does not use the shim: `mcp/claude.mcp.json` points it at the same server over
 HTTP (see `http_transport.py`), and so does a Codex configured by `kg_cli.py codex-config`. The HTTP port, the per-user HTTP token, `/health` and the
@@ -826,8 +828,68 @@ def base_python() -> str:
     return getattr(sys, "_base_executable", None) or sys.executable
 
 
+def find_program(name: str) -> str | None:
+    """The program `name` on PATH, never one in the working folder.
+
+    `shutil.which` looks in the working folder first on Windows, and this code runs inside a
+    repository, which may hold a program of that name. Only absolute PATH entries other than
+    the working folder count.
+    """
+    here = Path.cwd().resolve()
+    names = [f"{name}{ext}" for ext in (".exe", ".cmd", ".bat")] if sys.platform == "win32" else [name]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = Path(entry.strip('"'))
+        if not entry or not folder.is_absolute():
+            continue
+        try:
+            if folder.resolve() == here:
+                continue
+        except OSError:
+            continue
+        for candidate in (folder / each for each in names):
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return None
+
+
+_UV_PYTHON: list[str] = []
+
+
+def _ask_uv() -> str:
+    if os.environ.get("CODEBASE_KG_UV_PYTHON", "").strip() == "0":
+        return ""
+    uv = find_program("uv")
+    if not uv:
+        return ""
+    try:
+        # Run outside the repository and with --no-config: a repository's uv settings must not
+        # choose the interpreter the shared server runs on.
+        cache_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        out = subprocess.run(
+            [uv, "python", "find", "--system", "--no-project", "--no-config", ">=3.9"],
+            check=False, cwd=str(cache_dir()), stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=10, creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    path = Path(out.stdout.decode("utf-8", "replace").strip() or ".")
+    return str(path) if out.returncode == 0 and path.is_absolute() and path.is_file() else ""
+
+
+def uv_python() -> str | None:
+    if not _UV_PYTHON:
+        _UV_PYTHON.append(_ask_uv())
+    return _UV_PYTHON[0] or None
+
+
+def server_python() -> str:
+    # SQLite lays a database file out differently from one version to the next. The server
+    # and the CLI both write the committed graph, so they run on one interpreter where they can.
+    return uv_python() or base_python()
+
+
 def server_command(*extra: str) -> list[str]:
-    return [base_python(), "-I", "-S", "-c", _SERVER_ENTRY, str(MCP_DIR / "src"), *extra]
+    return [server_python(), "-I", "-S", "-c", _SERVER_ENTRY, str(MCP_DIR / "src"), *extra]
 
 
 def spawn_server(build: str) -> subprocess.Popen[bytes]:
@@ -877,7 +939,7 @@ def spawn_server_outside_job(build: str) -> None:
         f"import os,sys;sys.stderr=open({str(log_path(build))!r},'a',encoding='utf-8',buffering=1);"
         f"os.environ.update({env!r});{_SERVER_ENTRY}"
     )
-    command = subprocess.list2cmdline([base_python(), "-I", "-S", "-c", code, str(MCP_DIR / "src"), "--serve"])
+    command = subprocess.list2cmdline([server_python(), "-I", "-S", "-c", code, str(MCP_DIR / "src"), "--serve"])
     # Without ShowWindow=0 the new python.exe gets a console of its own, and with Windows
     # Terminal as the default terminal that console opens a blank terminal window.
     create = (

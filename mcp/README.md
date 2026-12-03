@@ -157,9 +157,11 @@ stdlib only and does three things:
 1. It reads `server-<build>.json` from the user cache directory (`%LOCALAPPDATA%\codebase-kg\` on
    Windows, `~/Library/Caches/codebase-kg/` on macOS, `$XDG_CACHE_HOME/codebase-kg/` or
    `~/.cache/codebase-kg/` elsewhere). The file names the port, pid and token of the running server.
-2. If no live server answers, it takes a lock file and starts one, detached: the base interpreter
-   of the Python running the shim, as `python -I -S -c <entry> <plugin>/mcp/src --serve`
-   (`shim.server_command`). It starts in about 0.2 s. The server's log is `server-<build>.log` in
+2. If no live server answers, it takes a lock file and starts one, detached, as
+   `python -I -S -c <entry> <plugin>/mcp/src --serve` (`shim.server_command`). With `uv` installed,
+   that Python is the one `uv run --no-project` runs `kg_cli.py` on, so the server and the CLI write
+   a graph with the same SQLite and the same bytes. Without `uv`, it is the base interpreter of the
+   Python running the shim. It starts in about 0.2 s. The server's log is `server-<build>.log` in
    the same directory.
 3. It connects to `127.0.0.1:<port>`, sends a one-line handshake (the token, the build, the session's
    cwd and its explicit graph path), and then relays JSON-RPC unchanged in both directions.
@@ -226,6 +228,7 @@ Antigravity CLI.
 |---|---|
 | `CODEBASE_KG_BRIDGE=1` | Serve the session through the stdio-to-HTTP bridge and not the TCP relay. |
 | `CODEBASE_KG_SHARED=0` | Skip the shared server; run a private stdio server for this session. |
+| `CODEBASE_KG_UV_PYTHON=0` | Run the server on the shim's base interpreter even when `uv` is installed. |
 | `CODEBASE_KG_SHARED_TIMEOUT` | Seconds the shim waits for the shared server before it falls back. Default 10. |
 | `CODEBASE_KG_IDLE_TIMEOUT` | Seconds the shared server stays up with no connections. Default 600. |
 | `CODEBASE_KG_HTTP_IDLE_TIMEOUT` | Seconds a server that holds the HTTP port stays up with no request and no connection. Default 28800 (8 hours). |
