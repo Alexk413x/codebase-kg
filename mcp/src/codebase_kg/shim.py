@@ -68,7 +68,6 @@ import json
 import math
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import threading
@@ -829,26 +828,57 @@ def base_python() -> str:
     return getattr(sys, "_base_executable", None) or sys.executable
 
 
+def find_program(name: str) -> str | None:
+    """The program `name` on PATH, never one in the working folder.
+
+    `shutil.which` looks in the working folder first on Windows, and this code runs inside a
+    repository, which may hold a program of that name. Only absolute PATH entries other than
+    the working folder count.
+    """
+    here = Path.cwd().resolve()
+    names = [f"{name}{ext}" for ext in (".exe", ".cmd", ".bat")] if sys.platform == "win32" else [name]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = Path(entry.strip('"'))
+        if not entry or not folder.is_absolute():
+            continue
+        try:
+            if folder.resolve() == here:
+                continue
+        except OSError:
+            continue
+        for candidate in (folder / each for each in names):
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return None
+
+
 _UV_PYTHON: list[str] = []
+
+
+def _ask_uv() -> str:
+    if os.environ.get("CODEBASE_KG_UV_PYTHON", "").strip() == "0":
+        return ""
+    uv = find_program("uv")
+    if not uv:
+        return ""
+    try:
+        # Run outside the repository and with --no-config: a repository's uv settings must not
+        # choose the interpreter the shared server runs on.
+        cache_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        out = subprocess.run(
+            [uv, "python", "find", "--system", "--no-project", "--no-config", ">=3.9"],
+            check=False, cwd=str(cache_dir()), stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=10, creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    path = Path(out.stdout.decode("utf-8", "replace").strip() or ".")
+    return str(path) if out.returncode == 0 and path.is_absolute() and path.is_file() else ""
 
 
 def uv_python() -> str | None:
     if not _UV_PYTHON:
-        found = ""
-        uv = shutil.which("uv")
-        if uv and os.environ.get("CODEBASE_KG_UV_PYTHON", "").strip() != "0":
-            try:
-                out = subprocess.run(
-                    [uv, "python", "find", "--system", "--no-project", ">=3.9"],
-                    check=False, stdin=subprocess.DEVNULL, capture_output=True,
-                    timeout=10, creationflags=NO_WINDOW,
-                )
-                path = out.stdout.decode("utf-8", "replace").strip()
-                if out.returncode == 0 and path and Path(path).is_file():
-                    found = path
-            except (OSError, subprocess.SubprocessError):
-                pass
-        _UV_PYTHON.append(found)
+        _UV_PYTHON.append(_ask_uv())
     return _UV_PYTHON[0] or None
 
 

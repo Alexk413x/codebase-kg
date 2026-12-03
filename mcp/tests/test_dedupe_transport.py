@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 import socket
 import sqlite3
 import stat
@@ -337,13 +336,14 @@ def test_base_python_skips_a_venv_launcher() -> None:
 def _uv_answers(monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: bytes) -> list[list[str]]:
     calls: list[list[str]] = []
 
-    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+    def run(command: list[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+        assert options["cwd"] == str(shim.cache_dir())
         calls.append(command)
         return subprocess.CompletedProcess(command, returncode, stdout, b"")
 
     monkeypatch.setattr(shim, "_UV_PYTHON", [])
     monkeypatch.delenv("CODEBASE_KG_UV_PYTHON")
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/uv" if name == "uv" else None)
+    monkeypatch.setattr(shim, "find_program", lambda name: "/bin/uv" if name == "uv" else None)
     monkeypatch.setattr(subprocess, "run", run)
     return calls
 
@@ -352,10 +352,10 @@ def test_the_server_runs_on_the_interpreter_uv_gives_the_cli(monkeypatch: pytest
     calls = _uv_answers(monkeypatch, 0, sys.executable.encode() + b"\n")
     assert shim.server_command("--serve")[0] == sys.executable
     assert shim.server_python() == sys.executable
-    assert calls == [["/bin/uv", "python", "find", "--system", "--no-project", ">=3.9"]]
+    assert calls == [["/bin/uv", "python", "find", "--system", "--no-project", "--no-config", ">=3.9"]]
 
 
-@pytest.mark.parametrize(("returncode", "stdout"), [(2, b""), (0, b""), (0, b"/no/such/python\n")])
+@pytest.mark.parametrize(("returncode", "stdout"), [(2, b""), (0, b""), (0, b"/no/such/python\n"), (0, b"python\n")])
 def test_the_server_falls_back_to_the_base_interpreter_when_uv_names_none(
     monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: bytes
 ) -> None:
@@ -366,7 +366,7 @@ def test_the_server_falls_back_to_the_base_interpreter_when_uv_names_none(
 def test_the_server_uses_the_base_interpreter_without_uv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shim, "_UV_PYTHON", [])
     monkeypatch.delenv("CODEBASE_KG_UV_PYTHON")
-    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(shim, "find_program", lambda name: None)
     assert shim.server_command("--serve")[0] == shim.base_python()
 
 

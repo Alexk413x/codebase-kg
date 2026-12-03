@@ -12,6 +12,8 @@ All notable changes to the `codebase-kg` plugin.
   two ran on different Pythons. Without `uv`, the server runs on the shim's base interpreter, as
   it did. `CODEBASE_KG_UV_PYTHON=0` keeps the base interpreter with `uv` installed. A running
   server keeps its interpreter until it is restarted.
+  The shim finds `uv` on PATH and never in the working folder, and runs it outside the repository
+  with `--no-config`, so a repository cannot choose the server's interpreter.
 
 ## [0.19.2] — 2026-12-02 — A code span between two words no longer reads as a history phrase
 
