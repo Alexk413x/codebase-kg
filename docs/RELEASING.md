@@ -75,13 +75,13 @@ nothing when a textconv command cannot resolve — it falls back silently.
    python3 <copy>/mcp/launch/kg_cli.py server stop --port <that port>
    ```
 
-4. **Open a PR and merge to main.** The tag points at the release build commit, which
-   the workflow creates from the merge commit.
+4. **Merge to main.** A merge never releases: `main` holds changes that ship with the
+   next release.
 
-5. **Check the tag.** On a push to `main`, `.github/workflows/release.yml` rebuilds the
-   `release` branch only when that branch holds another version than `main`, so a merge
-   that keeps the version releases nothing: `main` then holds changes that ship with the
-   next version. After the build, the workflow tags the head of `release`
+5. **Run the release and check the tag.** Start `.github/workflows/release.yml` by hand:
+   `gh workflow run release.yml --ref main`. It rebuilds the `release` branch only when
+   that branch holds another version than `main`, so a run on an unchanged version
+   releases nothing. After the build, the workflow tags the head of `release`
    `codebase-kg--v<version>` when that tag is missing. The annotation is the title of the
    version's changelog entry. Confirm the tag with `git ls-remote --tags origin`: the
    line that ends in `^{}` names the same commit as `refs/heads/release`.
