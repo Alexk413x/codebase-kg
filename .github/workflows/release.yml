@@ -40,9 +40,12 @@ jobs:
           version=$(python3 -c "import json; print(json.load(open('.claude-plugin/plugin.json'))['version'])")
           printf '%s %s\n' "$version" "$GITHUB_SHA" > mcp/src/codebase_kg/RELEASE
           git add -f mcp/src/codebase_kg/RELEASE
-          git commit -q -m "Release build of ${GITHUB_SHA::7}"
-          git cat-file -e HEAD:mcp/src/codebase_kg/RELEASE
-          git push -f origin release
+          tree=$(git write-tree)
+          parent=""
+          if git fetch -q origin +release:refs/remotes/origin/release; then parent="-p origin/release"; fi
+          commit=$(git commit-tree "$tree" $parent -m "Release build of ${GITHUB_SHA::7}")
+          git cat-file -e "$commit:mcp/src/codebase_kg/RELEASE"
+          git push origin "$commit:refs/heads/release"
       - name: Tag the release build if the version has no tag
         run: |
           git config user.name "github-actions[bot]"
