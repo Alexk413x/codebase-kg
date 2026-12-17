@@ -57,6 +57,9 @@ itself got 113 stale files where the truth was 47.
 
 ## The one thing that blocks
 
+The gate applies to a push that targets `main` or `master`. On a push to any other branch, the
+hook reports the same stale files as a warning and exits 0.
+
 `pre-push` exits non-zero when any **mapped file is stale**: its contents no longer match the digest
 recorded when the graph was built. The gate covers every stale file, including the files this push
 touches. Nothing else blocks — not the change-set findings, not an error inside the check itself,
