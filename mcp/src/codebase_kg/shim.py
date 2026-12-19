@@ -542,7 +542,14 @@ def pid_alive(pid: int) -> bool:
 
 
 def _is_zombie(pid: int) -> bool:
-    """Whether Linux reports the process as exited and not yet reaped; False where `/proc` is absent."""
+    """Whether the system reports the process as exited and not yet reaped; False where it will not say."""
+    if sys.platform == "darwin":
+        try:
+            state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                                   timeout=5, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return state.lstrip().startswith("Z")
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             return handle.read().rpartition(b")")[2].split()[:1] == [b"Z"]
