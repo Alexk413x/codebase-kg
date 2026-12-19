@@ -2,6 +2,20 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
+
+### Changed
+
+- The pre-push check blocks stale mapped files only on a push to `main` or `master`. On any other
+  branch it warns, so work in progress can be pushed before the graph is refreshed. A repository
+  gets this when its `.githooks` copy is updated.
+
+### Fixed
+
+- On macOS, a server that had exited but was not yet reaped counted as running, because the check
+  read `/proc`, which macOS does not have. The shim and `server stop` could wait on a server that
+  was already gone. The check asks `ps` there.
+
 ## [0.19.3] — 2026-12-02 — The server and the CLI write a graph with the same bytes
 
 ### Changed
