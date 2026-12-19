@@ -10,6 +10,7 @@ The end-to-end tests launch `shim.py` the way a stdio client does.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -180,7 +181,9 @@ def _hang_up(sock: socket.socket) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
-        pass
+        # macOS refuses SHUT_RDWR once the peer has closed its side, and then sends nothing.
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_WR)
     sock.close()
 
 
