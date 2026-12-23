@@ -160,8 +160,8 @@ def comment_free_sha(path: str, data: bytes) -> str:
     digest instead, which is the stricter answer: a file that is not `.py`, a file
     the tokenizer rejects, a file with a bare carriage return, a comment-only line
     after a backslash, an f-string or t-string that holds a `#`, reuses its own
-    quote, or has a backslash or a line break in a field, and a t-string that has a
-    backslash anywhere.
+    quote, has a backslash in a field, or is single-quoted with a line break in a
+    field, and a t-string that has a backslash anywhere.
 
     `git-hooks/kg_pre_push.py` carries a copy of this rule, and
     `tests/test_hook_parity.py` asserts the two agree.
