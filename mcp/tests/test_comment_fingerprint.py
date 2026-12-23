@@ -150,9 +150,61 @@ def _hook() -> types.ModuleType:
     return module
 
 
+RAW = [
+    b'x = f"{d["#a"]}"\n',
+    b'c = f"{d["#a"]}"; go(1)\n',
+    b'x = f"{d["a"]}"  # why\n',
+    b'x = f\'{d["#a"]}\'  # why\n',
+    b'x = f"{f"{y}"}"  # why\n',
+    b'x = f"{\'a"b\'}"  # why\n',
+    b'x = f"{\'\\n\'.join(y)}"  # why\n',
+    b'x = f"{y\n}"  # why\n',
+    b'x = f"{y \\\n}"  # why\n',
+    b'x = f"{y # note\n}"\n',
+    b'x = f"{y:#x\n}"\n',
+    b't"""{x=  # a\n}"""\n',
+    b'q = t"#a{x}"\n',
+    b'q = rt"#a{x}"  # why\n',
+    b'q = t"{d["x"]}"  # why\n',
+    b'q = t"{d["#x"]}"\n',
+    b'q = t"{\'\\n\'.join(y)}"  # why\n',
+    b'q = t"a\\n{y}"  # why\n',
+    b'x = f"{\'\'\'a\nb\'\'\'}"  # why\n',
+    b'x = 1 \\\n# c\n-2\n',
+    b'x = 1 \\\n    # c\n-2\n',
+    b"x = 'open  # a\n",
+    b'f"{:\n=\'\'}r\n',
+]
+
+COMMENT_FREE = [
+    (b'x = f"{y}"  # why\n', b'x = f"{y}"\n'),
+    (b'x = f"{d[\'a\']}"  # why\n', b'x = f"{d[\'a\']}"\n'),
+    (b'x = f"a \\"b\\" {y}"  # why\n', b'x = f"a \\"b\\" {y}"\n'),
+    (b'x = f"a\\n{y:{w}}"  # why\n', b'x = f"a\\n{y:{w}}"\n'),
+    (b'x = f"{f\'{y}\'}"  # why\n', b'x = f"{f\'{y}\'}"\n'),
+    (b'x = f"""{y\n}"""  # why\n', b'x = f"""{y\n}"""\n'),
+    (b'x = f"a \\\nb {y}"  # why\n', b'x = f"a \\\nb {y}"\n'),
+    (b'q = t"{y}"  # why\n', b'q = t"{y}"\n'),
+    (b't = "s"  # why\n', b't = "s"\n'),
+    (b'x = 1 \\\n+ 2  # why\n# own line\n', b'x = 1 \\\n+ 2\n'),
+]
+
+
+@pytest.mark.parametrize("data", RAW)
+def test_source_that_pythons_read_differently_takes_the_raw_digest(data: bytes) -> None:
+    assert comment_free_sha("m.py", data) == content_sha(data)
+
+
+@pytest.mark.parametrize(("data", "kept"), COMMENT_FREE)
+def test_source_that_every_python_reads_the_same_is_comment_free(data: bytes, kept: bytes) -> None:
+    assert comment_free_sha("m.py", data) == content_sha(kept)
+
+
 @pytest.mark.parametrize(
     "data",
-    [SOURCE, SOURCE.replace(b"\n", b"\r\n"), b"x = 1\n", b"def f(:\n", b"no newline"],
+    [SOURCE, SOURCE.replace(b"\n", b"\r\n"), b"x = 1\n", b"def f(:\n", b"no newline"]
+    + RAW
+    + [data for data, _ in COMMENT_FREE],
 )
 def test_the_hook_copy_agrees_with_the_package(data: bytes) -> None:
     hook = _hook()
