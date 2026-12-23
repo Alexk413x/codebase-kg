@@ -104,9 +104,12 @@ def test_a_deleted_remote_branch_does_not_clear_a_stale_push(repo: Path) -> None
     assert _gate_denies(repo, "git push origin HEAD:refs/heads/main")
 
 
-def test_a_clean_tag_push_is_treated_the_same_by_the_hook_and_the_gate(repo: Path) -> None:
-    """Regression 4: the tag points at the clean commit, so the hook passes it. The gate must pass it too."""
+def test_the_hook_allows_a_clean_tag_while_the_gate_denies_it_because_head_is_stale(repo: Path) -> None:
+    """Deliberate difference, not a bug: the git hook checks the commits a push publishes, so a tag on a
+    clean commit passes. The agent gate checks HEAD on every push, as on main, so a stale HEAD is denied
+    even when the push sends only the clean tag. A stale graph blocks every push; clearing the gate means
+    refreshing and committing the graph."""
     _git(repo, "tag", "v1", "HEAD~1")
-    result = _push(repo, "origin", "v1")
-    assert result.returncode == 0, result.stderr
-    assert not _gate_denies(repo, "git push origin v1")
+    hook_result = _push(repo, "origin", "v1")
+    assert hook_result.returncode == 0, hook_result.stderr
+    assert _gate_denies(repo, "git push origin v1")

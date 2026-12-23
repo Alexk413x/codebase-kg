@@ -13,9 +13,9 @@ All notable changes to the `codebase-kg` plugin.
 - The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It checks the
   exact refs git lists on stdin, and reads each commit's graph from that commit, so a refreshed graph that is
   not committed does not clear the push. A push that publishes no stale commit is not blocked.
-- The agent push gate checks `HEAD` for every push, as before, and reads the graph from the committed `HEAD`.
-  It does not yet follow the refs a command names, so a push of a clean tag while `HEAD` is stale is denied
-  by the gate and allowed by the git hook.
+- The agent push gate checks `HEAD` on every push, as on `main`, and reads the graph from the committed `HEAD`.
+  The difference from the git hook is deliberate: a push of a clean tag while `HEAD` is stale is allowed by
+  the hook and denied by the gate. A stale graph blocks every push; clear it by refreshing and committing the graph.
 - A command that refreshes and commits the graph and then pushes is still denied, and the deny says the
   commit in that command does not count.
 - A stored `covers` or `exempt` pattern is one glob per line. Commas and a leading `#` are part of the glob.

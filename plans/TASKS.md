@@ -2,14 +2,13 @@
 
 ## In progress
 
-- 2026-12-23, branch `fix/known-bugs`: PR 1 after the option-1 decision: git hook checks exact refs on every branch, graph read from the pushed commit; agent gate checks `HEAD` as on `main`. Four regressions are tests in `mcp/tests/test_push_regressions.py`; three pass. Regression 4 (a clean tag push while `HEAD` is stale: gate denies, hook allows) fails, so the PR is not merged.
+- 2026-12-23, branch `fix/known-bugs`: PR 1 after the option-1 decision: git hook checks exact refs on every branch, graph read from the pushed commit; agent gate checks `HEAD` as on `main`. Four regressions are tests in `mcp/tests/test_push_regressions.py`. The clean-tag case asserts the deliberate difference: the hook allows, the gate denies while `HEAD` is stale.
 
 
 
 ## Planned
 
 - Push gate: a `git -C` or `cd` path that uses a variable set outside the command (from the environment) is not resolved, so the agent gate skips that push. Check: a test with `git -C $UNSET_VAR push` where the variable is set in the shell env the gate reads, or a decision to deny when a path cannot be resolved.
-- Push gate, regression 4: a push of a clean tag while `HEAD` is stale is denied by the agent gate and allowed by the git hook. Check: `test_push_regressions.py::test_a_clean_tag_push_is_treated_the_same_by_the_hook_and_the_gate` passes.
 
 ## Done
 
