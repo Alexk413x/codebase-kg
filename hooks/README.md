@@ -254,14 +254,16 @@ files with the total count.
   `-n`) and `--help` send nothing and pass.
   `git commit -m "push"`, `git stash push` and `echo git push` are not a push, and a heredoc body is
   not scanned. A Git Bash path such as `/c/Users/…` after `cd` or `git -C` resolves to its Windows
-  drive path. Claude Code calls the hook only for Bash commands that match `Bash(git *)` and
-  PowerShell commands that match `PowerShell(git *)`. For PowerShell the hook reads `$env:NAME = value`
-  as an env prefix, `Set-Location` and its aliases as `cd`, and a trailing backtick as a line join.
+  drive path. For PowerShell the hook reads `$env:NAME = value` as an env prefix, `Set-Location` and
+  its aliases as `cd`, and a trailing backtick as a line join.
+- **Runs on every search and shell call.** The Claude Code hook has no `if` filter. `hooks.json`
+  calls `kg_hook_pre` for every `Grep`, `Glob`, `Bash` and `PowerShell` call. The server runs the
+  push gate only for a `Bash` or `PowerShell` command that contains both `git` and `push`.
 - **Uses the pre-push hook's comparison.** The hook loads `git-hooks/kg_pre_push.py` by path and
   compares every anchored file against `HEAD`, so both agree on what is stale. The graph comes from
   `HEAD`, or from disk when `HEAD` holds no readable copy.
-- **A skip is the user's decision (Claude Code).** `hooks.json` asks the server
-  (`kg_hook_push_gate`, `mcp/src/codebase_kg/push_gate.py`), which reads the command with this script's
+- **A skip is the user's decision (Claude Code).** `hooks.json` asks the server (`kg_hook_pre`, which
+  hands a push to `mcp/src/codebase_kg/push_gate.py`), which reads the command with this script's
   parser. A push whose own prefix carries `SKIP_KG=1`, or `KG_STALE_ACK=<n>` naming the stale count
   (also after an earlier `export`), does not pass by itself. The server answers
   `permissionDecision: "ask"`, so Claude Code shows its permission prompt with the stale files listed,
@@ -282,8 +284,8 @@ files with the total count.
   the check silently. A push that only deletes refs (`git push --delete`, `git push origin :branch`)
   passes, because it publishes no commits.
 - **Fails open.** A parse error, an unreadable graph, any other error, or an unreachable server allows
-  the push. The git hook still blocks it. The hook sets no `onFailure: "block"`: it runs for every git
-  command, so blocking on failure would stop `git status` when the server is down.
+  the push. The git hook still blocks it. The hook sets no `onFailure: "block"`: it runs for every
+  search and shell call, so blocking on failure would stop all of them when the server is down.
 - **The agent refreshes, without asking.** When this hook denies, the reason tells the agent to run
   `/codebase-kg:refresh`, commit the graph and push again without asking the user. A second hook answers
   `allow` for the twelve graph write tools (`kg_hook_allow_write`), so the refresh does not stop at a

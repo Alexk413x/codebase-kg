@@ -290,7 +290,7 @@ Then tell the user what is now live:
   the search gate in Claude Code; `search_gate: off` in `.claude/codebase-kg.local.md` turns that off.
 - **One command per clone**: everyone else who clones this repo runs `sh <hooks dir>/install.sh` once.
   It needs plain git, POSIX sh and `uv` — no Claude Code and no plugin install.
-- The fix for drift is `/codebase-kg:refresh`; deeper drift is `/codebase-kg:validate`.
+- The fix for drift is `/codebase-kg:refresh`; deeper drift is `/codebase-kg:audit`.
 
 ### 11. Codex only — the MCP server
 
