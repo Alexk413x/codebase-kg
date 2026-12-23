@@ -460,26 +460,21 @@ def _ref_shas(cwd: Path, pattern: str) -> list[tuple[str, str]]:
 
 
 def _remote_refs(cwd: Path, remote: str) -> dict[str, str]:
-    """The refs `remote` has, name to object name, as `git ls-remote` reports them.
+    """The remote-tracking refs for `remote`, as branch ref name to object name.
 
-    Empty when the remote cannot be read. Then every local ref counts as new, which
-    is the check's conservative side.
+    Reads local refs only. A remote that is not a configured name, such as a URL or
+    a transport helper, is not contacted, and returns {}. Then every candidate counts
+    as new, which is the conservative side. Tracking refs can lag the remote, and a
+    lagging ref also counts as new, so the check never clears a push it should block.
     """
-    try:
-        proc = subprocess.run(
-            ["git", "ls-remote", remote], cwd=cwd, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", check=False, timeout=60,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    if remote.startswith("-") or remote not in _git_out(cwd, "remote").splitlines():
         return {}
-    refs: dict[str, str] = {}
-    if proc.returncode == 0:
-        for line in proc.stdout.splitlines():
-            sha, _, name = line.partition("\t")
-            if name and not name.endswith("^{}"):
-                refs[name] = sha
-    return refs
+    prefix = f"refs/remotes/{remote}/"
+    return {
+        f"refs/heads/{name[len(prefix):]}": sha
+        for name, sha in _ref_shas(cwd, prefix)
+        if name.startswith(prefix) and name != f"{prefix}HEAD"
+    }
 
 
 def _full_ref(name: str) -> str:
