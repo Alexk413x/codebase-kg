@@ -4,6 +4,7 @@
 
 ## Planned
 
+- Gate docs, remaining drift (own PR): `hooks/README.md` says `SKIP_KG=1` silences the push gate and omits Antigravity under the ways through; `git-hooks/README.md` does not say Claude Code asks or denies; the `push_gate.py` docstring says the hook runs only on git commands. Check: each statement matches `hooks.json` and the gate.
 - Comment-free digest, type comments (own PR): `# noqa  # type: ignore` is dropped as an ordinary comment, so removing it reads as fresh. Check: `x = 1  # noqa  # type: ignore` and `x = 1` give different digests.
 - Graph merge, output (own PR): a merge of `.db` inputs prints one `wrote <temporary file>` line for each input. Check: a merge of three databases prints only the line that names the merged file.
 - Push checks, one acknowledgement (own PR): the git hook counts the stale files of the pushed commits and the agent gate counts those of `HEAD`, so for a push of another branch one `KG_STALE_ACK=<n>` cannot satisfy both when the counts differ. The gate needs the refs from the command. Check: with `HEAD` 1 file stale and branch `o` 2 files stale, one value lets `git push origin o` pass the gate and the hook.

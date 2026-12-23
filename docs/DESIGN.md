@@ -210,8 +210,11 @@ The push check blocks on one finding only: a mapped file whose content no longer
 digest, including files the push touches. A push publishes the code, so the graph has to match it
 first. The block tells the session or person pushing to run `/codebase-kg:refresh`, commit the
 graph and push again; the hook runs no model itself. The `PreToolUse` hook `hooks/kg_push_gate.py` denies an agent's
-`git push` on the same finding. `KG_STALE_ACK=<n>` and `SKIP_KG=1` pass both. Unmapped, deleted and
-drifted files in the pushed commits stay advice, and so does the whole pre-commit check.
+`git push` on the same finding. `KG_STALE_ACK=<n>`, with the stale file count, and `SKIP_KG=1` pass
+the git hook. In Claude Code they do not pass the agent gate by themselves: the gate asks the user,
+or denies the push when no permission prompt is available. In Codex, Copilot CLI and Antigravity CLI
+the gate runs as a script, and both variables pass it. Unmapped, deleted and drifted files in the
+pushed commits stay advice, and so does the whole pre-commit check.
 
 ## The verification that could only pass
 

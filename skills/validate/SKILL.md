@@ -40,6 +40,9 @@ Everything here is a question the file cannot answer about itself — it needs t
 - **Reference problems** (`reference_issues`) — a documentation reference whose `path` or `symbol`
   is not one of its node's own anchors. It counts against `ok`. The usual cause is an anchor that
   moved while the reference that narrowed to it did not.
+- **Requirement issues** (`requirement_issues`) — every requirement link that is not `confirmed`. A
+  `broken` link is an `error` and counts against `ok`. `suspect`, `unconfirmed` and `unverifiable`
+  links are `warning`s, which are advice (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §14).
 - **Description violations** — a description carrying a ticket ref, a date, or change narrative.
   Should be empty: the builder rejects these. A hit means the file was written by something else.
 
@@ -56,7 +59,8 @@ that was never at risk:
 | `matched` with no counterpart, `divergent` with no divergence, `*-only` with a counterpart | CHECK constraints — unwritable |
 | line-number anchors | CHECK constraint — unwritable |
 
-`kg_validate` returns these as `guaranteed_by_schema` so the report can say *why* they are absent.
+`kg_validate` returns a `guaranteed_by_schema` list so the report can say *why* findings are absent.
+The list covers the rows above except line-number anchors, and adds description length and shape.
 
 ## Workflow
 
@@ -77,19 +81,21 @@ Arguments go in one JSON object after the tool name, with the MCP parameter name
    count.
 2. **Run `kg_validate`.** It returns `anchor_issues`, `coverage`, `changed_since_built`,
    `staleness`, `counterpart_issues`, `description_issues`, `external_link_issues`,
-   `reference_issues`, plus
+   `reference_issues`, `requirement_issues`, plus
    `source_checked`
    (whether the source tree was reachable), `source_base` (the directory anchors resolved from) and
-   `anchors_checked`. Report `external_link_issues` — its `error`-severity entries count against
-   `ok`, so skipping them lets you call a graph clean over a payload that says `ok: false`.
+   `anchors_checked`. Report `external_link_issues` and `requirement_issues` — their
+   `error`-severity entries count against `ok`, so skipping them lets you call a graph clean over a
+   payload that says `ok: false`.
 3. **Check `coverage.declared` first.** If it is `false`, the coverage answer is *incomplete* — the
    graph has no `covers`, so file types it has never mapped were not looked at. Report that as the
    headline finding, not a footnote: a clean coverage number from an undeclared graph means nothing.
 4. **Report** in the format below. Sort by severity: ungreppable anchors first (they break
-   navigation), then coverage gaps, then drift, then counterpart and external link issues.
-5. **Recommend, do not act.** Point each finding at its fix — `refresh` for stale anchors and
-   coverage gaps, `link` for counterpart issues. Do not edit the graph from this skill unless the
-   user asks.
+   navigation), then coverage gaps, then drift, then counterpart, external link, reference,
+   requirement and description issues. Within a section, put `error` entries before `warning` ones.
+5. **Recommend, do not act.** Point each finding at its fix — `refresh` for stale anchors,
+   coverage gaps, reference problems and requirement links, `link` for counterpart issues. Do not
+   edit the graph from this skill unless the user asks.
 
 ## Report format
 
@@ -113,6 +119,15 @@ Counterpart issues (<n>):
 External link issues (<n>):
 - <node-id>: <target> — <malformed (including an absolute path) | names a node the peer graph does not contain>  → run link
 - <node-id>: <target> — peer graph absent or unreadable (unknown, not broken)
+
+Reference problems (<n>):
+- <node-id>: <url> — <issue>  → run refresh
+
+Requirement issues (<n>):
+- <req_id>: <kind> link to <node | target> — <state>  [error | warning]  → run refresh
+
+Description violations (<n>):
+- <node-id>: <issue>
 
 Guaranteed by the store (not checked, cannot occur): <echo kg_validate's guaranteed_by_schema
 list verbatim — do not retype it from memory, the two have drifted before>.
