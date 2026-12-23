@@ -25,7 +25,7 @@ from . import clean, requirement_tools, staleness
 from .coverage import CoverageReport, classify, dir_may_hold, resolve_source_base
 from .links import Resolution, resolve
 from .store import CodeGraph, StoreError, tokenize
-from .writer import file_sha
+from .writer import file_fingerprint
 
 # Directories that are never source (mirrors the pre-push gate's list).
 IGNORE_DIRS = {
@@ -419,7 +419,8 @@ def _staleness_at(
         return staleness.unchecked("no source tree found for the graph's anchors"), [], {}
     anchored = graph.anchor_paths()
     digests = staleness.digest_tree(anchored, base)
-    split = staleness.classify(anchored, graph.sources(), digests)
+    fingerprints = staleness.fingerprint_tree(anchored, base)
+    split = staleness.classify(anchored, graph.sources(), digests, fingerprints)
     stale_nodes = graph.node_ids_for_paths(split.stale)
     return staleness.report(split, stale_nodes), stale_nodes, digests
 
@@ -527,7 +528,7 @@ class SourceCache:
 
     def __init__(self) -> None:
         self._walks: dict[tuple[str, tuple[str, ...]], list[str]] = {}
-        self._files: dict[Path, tuple[bool, str | None, str | None]] = {}
+        self._files: dict[Path, tuple[bool, str | None, str | None, str | None]] = {}
 
     def walk(self, base: Path, covers: Iterable[str]) -> list[str]:
         key = (str(base), tuple(sorted(covers)))
@@ -535,21 +536,24 @@ class SourceCache:
             self._walks[key] = walk_sources(base, covers=covers)
         return self._walks[key]
 
-    def read(self, fp: Path) -> tuple[bool, str | None, str | None]:
+    def read(self, fp: Path, rel: str) -> tuple[bool, str | None, str | None, str | None]:
         if fp not in self._files:
-            self._files[fp] = _read_source(fp)
+            self._files[fp] = _read_source(fp, rel)
         return self._files[fp]
 
 
-def _read_source(fp: Path) -> tuple[bool, str | None, str | None]:
-    """Whether the file exists, its text, and its digest."""
+def _read_source(fp: Path, rel: str) -> tuple[bool, str | None, str | None, str | None]:
+    """Whether the file exists, its text, its digest, and its comment-free digest."""
     if not fp.is_file():
-        return False, None, None
+        return False, None, None, None
     try:
         src: str | None = fp.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         src = None
-    return True, src, file_sha(fp)
+    found = file_fingerprint(fp, rel)
+    if found is None:
+        return True, src, None, None
+    return True, src, found[0], found[1]
 
 
 def _check_anchors(graph: CodeGraph, base: Path, cache: SourceCache | None = None) -> AnchorCheck:
@@ -578,6 +582,7 @@ def _check_anchors(graph: CodeGraph, base: Path, cache: SourceCache | None = Non
     out = AnchorCheck()
     anchors = graph.all_anchors()
     current: dict[str, str] = {}
+    fingerprints: dict[str, str] = {}
     path: str | None = None
     src: str | None = None
     exists = False
@@ -586,9 +591,10 @@ def _check_anchors(graph: CodeGraph, base: Path, cache: SourceCache | None = Non
         if anchor.path != path:
             path = anchor.path
             fp = base / anchor.path
-            exists, src, sha = cache.read(fp) if cache else _read_source(fp)
-            if sha is not None:
+            exists, src, sha, fingerprint = cache.read(fp, path) if cache else _read_source(fp, path)
+            if sha is not None and fingerprint is not None:
                 current[anchor.path] = sha
+                fingerprints[anchor.path] = fingerprint
         if not exists:
             out.issues.append({"node": node_id, "anchor": str(anchor), "issue": "file not found"})
             continue
@@ -598,7 +604,7 @@ def _check_anchors(graph: CodeGraph, base: Path, cache: SourceCache | None = Non
             )
 
     out.digests = current
-    out.split = staleness.classify(graph.anchor_paths(), graph.sources(), current)
+    out.split = staleness.classify(graph.anchor_paths(), graph.sources(), current, fingerprints)
     out.unhashed = len(out.split.unbaselined)
     stale = set(out.split.stale)
     out.changed = [

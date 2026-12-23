@@ -313,6 +313,18 @@ def test_file_sha_of_an_unreadable_path_is_none(tmp_path) -> None:
 # vendored into repos with no plugin install. If these disagree, the number an
 # agent reads and the number a push blocks on are different numbers — which is
 # precisely the confusion the one-helper rule was introduced to end.
+def test_comment_free_sha_has_not_drifted_between_the_copies() -> None:
+    import inspect
+
+    from codebase_kg import writer
+
+    assert _body(inspect.getsource(writer.comment_free_sha)) == _body(
+        inspect.getsource(kg_pre_push.comment_free_sha)
+    )
+    assert writer._CODING_COMMENT.pattern == kg_pre_push._CODING_COMMENT.pattern
+    assert writer._TYPE_COMMENT.pattern == kg_pre_push._TYPE_COMMENT.pattern
+
+
 def test_classify_has_not_drifted_between_the_copies() -> None:
     import inspect
 
