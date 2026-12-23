@@ -17,10 +17,13 @@ than surfacing as a bare SQLite IntegrityError.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import re
 import sqlite3
 import tempfile
 import time
+import tokenize
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
@@ -131,6 +134,67 @@ def content_sha(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
+_CODING_COMMENT = re.compile(r"#.*coding[:=]")
+_TYPE_COMMENT = re.compile(r"#\s*type:")
+
+
+def comment_free_sha(path: str, data: bytes) -> str:
+    """SHA-256 of a Python file with its comments removed, else `content_sha(data)`.
+
+    A comment is not a behaviour, so deleting one must not mark its file stale.
+    A comment-only line goes entirely; a comment after code is cut off the line.
+    Everything else stays byte for byte, docstrings included, because a tool
+    reads its docstring. A shebang, a coding declaration on line 1 or 2, and a
+    `# type:` comment stay too: each one changes how the file runs or checks.
+
+    Anything the tokenizer rejects, and any file that is not `.py`, takes the raw
+    digest. That is the stricter answer, never a looser one.
+
+    `git-hooks/kg_pre_push.py` carries a copy of this rule, and
+    `tests/test_hook_parity.py` asserts the two agree.
+    """
+    if not path.endswith(".py"):
+        return content_sha(data)
+    folded = data.replace(b"\r\n", b"\n")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(folded).readline)
+        text = folded.decode(encoding)
+        comments = [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+            if tok.type == tokenize.COMMENT
+        ]
+    except (SyntaxError, tokenize.TokenError, UnicodeDecodeError, LookupError):
+        return content_sha(data)
+    lines = text.split("\n")
+    dropped: set[int] = set()
+    for tok in comments:
+        row, col = tok.start
+        keep = (
+            (row == 1 and tok.string.startswith("#!"))
+            or (row <= 2 and _CODING_COMMENT.match(tok.string) is not None)
+            or _TYPE_COMMENT.match(tok.string) is not None
+        )
+        if keep:
+            continue
+        before = lines[row - 1][:col]
+        if before.strip():
+            lines[row - 1] = before.rstrip()
+        else:
+            dropped.add(row)
+    kept = "\n".join(line for i, line in enumerate(lines, 1) if i not in dropped)
+    return content_sha(kept.encode(encoding))
+
+
+def file_fingerprint(path: Path, rel: str) -> tuple[str, str] | None:
+    """The raw digest and the comment-free digest of a file, or None if it cannot be read."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return content_sha(data), comment_free_sha(rel, data)
+
+
 def file_sha(path: Path) -> str | None:
     """SHA-256 of a file's content, or None if it cannot be read."""
     try:
@@ -161,19 +225,23 @@ def stamp_hashes(
     that path just has no baseline to compare against.
     """
     digests: dict[str, str] = dict(existing or {})
-    for node in nodes:
-        for anchor in node.anchors:
-            if anchor.path in digests:
-                continue
-            sha = file_sha(base / anchor.path)
-            if sha is None:
-                report.missing_sources.append(anchor.path)
-            else:
-                digests[anchor.path] = sha
+    anchored = {a.path for n in nodes for a in n.anchors}
+    for path in sorted(anchored):
+        found = file_fingerprint(base / path, path)
+        if found is None:
+            if path not in digests:
+                report.missing_sources.append(path)
+            continue
+        raw, fingerprint = found
+        recorded = digests.get(path)
+        # A recorded raw digest that the file still matches is upgraded to the
+        # comment-free one, so a later comment-only edit does not read as drift.
+        # A recorded digest the file does not match is kept: that file is stale.
+        if recorded is None or recorded == raw:
+            digests[path] = fingerprint
     report.missing_sources = sorted(dict.fromkeys(report.missing_sources))
     # Only paths this graph actually anchors — a stale entry for a file no node
     # points at any more would otherwise ride along forever.
-    anchored = {a.path for n in nodes for a in n.anchors}
     kept = {p: s for p, s in digests.items() if p in anchored}
     report.hashed = len(kept)
     return kept

@@ -2,6 +2,8 @@
 
 ## In progress
 
+- 2026-12-22, branch `fix/comment-fingerprint`: PR 2, a comment-only edit to a `.py` file is not drift; builds upgrade matching raw baselines. Check: comment-only edit fresh and stale-before stays stale in `test_comment_fingerprint.py`; `mcp` pytest green.
+
 ## Planned
 
 ## Done

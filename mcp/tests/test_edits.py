@@ -72,7 +72,9 @@ def test_a_write_reads_the_source_tree_once_for_both_validations(
     reads: list[Path] = []
     walks: list[Path] = []
     read, walk = tools._read_source, tools.walk_sources
-    monkeypatch.setattr(tools, "_read_source", lambda fp: (reads.append(fp), read(fp))[1])
+    monkeypatch.setattr(
+        tools, "_read_source", lambda fp, rel: (reads.append(fp), read(fp, rel))[1]
+    )
     monkeypatch.setattr(
         tools, "walk_sources", lambda base, covers=(): (walks.append(base), walk(base, covers))[1]
     )

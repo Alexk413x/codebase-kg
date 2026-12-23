@@ -394,7 +394,7 @@ def test_stats_counts_requirements_and_known_issues(graph: CodeGraph) -> None:
 def test_stats_counts_changed_nodes_that_serve_nothing(graph: CodeGraph) -> None:
     source_root = graph.path.parent.parent / "src"
     for name in ("adder.py", "orphan.py"):
-        (source_root / name).write_text("# edited\n", encoding="utf-8")
+        (source_root / name).write_text("EDITED = True\n", encoding="utf-8")
 
     out = tools.kg_stats(graph)
 
@@ -563,7 +563,7 @@ def test_search_passes_its_limit_to_the_helper(graph: CodeGraph, calls: Calls) -
 def test_stats_reuses_one_staleness_pass(
     graph: CodeGraph, calls: Calls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (graph.path.parent.parent / "src" / "orphan.py").write_text("# edited\n", encoding="utf-8")
+    (graph.path.parent.parent / "src" / "orphan.py").write_text("EDITED = True\n", encoding="utf-8")
     passes: list[int] = []
     real = staleness.digest_tree
 

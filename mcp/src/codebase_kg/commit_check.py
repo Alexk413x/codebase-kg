@@ -271,8 +271,10 @@ def _findings_message(checker: Any, repo: Path, commits: list[str], base: str | 
     root = checker.norm_root(cfg.get("root") or graph.root)
     candidates = checker.drift_candidates(changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt)
     current = checker.digests_for(candidates, ["HEAD"]) if candidates else {}
+    fingerprints = checker.fingerprints_for(candidates, ["HEAD"]) if candidates else {}
     findings = checker.analyze(
         changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt, graph.baselines, current,
+        fingerprints,
     )
     drift = message(findings, graph_rel, commits) if any(findings) else None
     try:

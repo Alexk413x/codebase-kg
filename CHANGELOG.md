@@ -2,6 +2,15 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## Unreleased
+
+### Changed
+
+- A comment-only edit to a Python file no longer marks it stale. Baselines for `.py` files
+  ignore comments; a shebang, a coding declaration on the first two lines and a `# type:` comment
+  still count. Docstrings still count. Builds upgrade a baseline the file still matches to the
+  comment-free digest, so an existing graph needs one build before its comment edits are exempt.
+
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 
 ### Changed
