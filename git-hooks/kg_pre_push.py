@@ -54,8 +54,13 @@ no check.
 The changeset comes from git's pre-push stdin (one `<local_ref> <local_sha>
 <remote_ref> <remote_sha>` line per pushed ref), so it reflects exactly what is
 being pushed — any branch, new branches (diffed from the merge-base with the
-remote default, or every not-yet-remote commit), skipping ref deletions. A manual
-run without stdin falls back to `@{u}...HEAD` / `origin/<default>...HEAD`.
+remote default, or every not-yet-remote commit), skipping ref deletions.
+
+With no refs on stdin, the run cannot tell what is being published: a push with
+nothing to publish, a manual run, and a hook that read stdin first all look the
+same. It checks `HEAD` against the graph on disk, with `@{u}...HEAD` or
+`origin/<default>...HEAD` as the change set, and blocks only when the checked-out
+branch is main or master, or `HEAD` is detached.
 
 This script has **no dependency** on the codebase-kg MCP package (sqlite3 is
 stdlib), so it can be copied straight into any repo's hooks and runs anywhere
@@ -76,8 +81,10 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import tokenize
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -429,11 +436,29 @@ def load_config(repo: Path) -> dict[str, str]:
     return {}
 
 
-def find_graph_rel(repo: Path, cfg: dict[str, str]) -> str | None:
-    """Graph path relative to the repo root, as it appears in `git diff` output.
-    `kg_path` is honored so a checkout predating the rename keeps working."""
+def graph_path(repo: Path, cfg: dict[str, str]) -> str:
+    """The graph path relative to the repo root, as git names it.
+
+    A configured path can be absolute, and git resolves none of those. A path
+    outside the repo comes back absolute. `kg_path` is honored so a checkout
+    predating the rename keeps working.
+    """
     raw = cfg.get("graph_path") or cfg.get("kg_path") or DEFAULT_GRAPH
     rel = raw.replace("\\", "/").removeprefix("./")
+    target = Path(os.path.realpath(repo / rel))
+    for parent in target.parents:
+        # `samefile` also matches a root spelled through a link or in another case.
+        try:
+            if os.path.samefile(parent, repo):
+                return target.relative_to(parent).as_posix()
+        except OSError:
+            continue
+    return target.as_posix()
+
+
+def find_graph_rel(repo: Path, cfg: dict[str, str]) -> str | None:
+    """`graph_path` when the working tree has that file, else None."""
+    rel = graph_path(repo, cfg)
     return rel if (repo / rel).is_file() else None
 
 
@@ -483,15 +508,10 @@ def matches_any(path: str, compiled) -> bool:
 
 
 def parse_patterns(raw):
-    """A stored meta value back into a pattern list."""
+    """A stored meta value back into a pattern list: one glob per line."""
     if not raw:
         return []
-    out: list[str] = []
-    for line in raw.replace(",", "\n").splitlines():
-        item = line.strip()
-        if item and not item.startswith("#"):
-            out.append(item)
-    return out
+    return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
 # --- staleness (verbatim copy of codebase_kg/staleness.py) -------------------
@@ -886,6 +906,103 @@ def standing_line(stale: list[str], nodes: list[str], graph_rel: str) -> str:
     )
 
 
+# --- the push rule: one function for the git hook and the agent gate ---------
+def graph_blob(rev: str, rel: str) -> bytes | None:
+    """The graph file as committed at `rev`, or None when that commit has no such file."""
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{rev}:{rel}"], cwd=GIT_CWD, capture_output=True, check=False
+        )
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+class TipGraph(NamedTuple):
+    """The graph that one pushed commit is checked against."""
+
+    rev: str
+    rel: str
+    db: Path
+    graph: Graph
+
+
+def disk_graph(repo: Path, rev: str, cfg: dict[str, str]) -> TipGraph | None:
+    """The graph in the working tree, for a check of `rev`, or None when there is no readable one."""
+    rel = find_graph_rel(repo, cfg)
+    graph = read_graph(repo / rel) if rel is not None else None
+    return TipGraph(rev, rel, repo / rel, graph) if rel is not None and graph is not None else None
+
+
+@contextmanager
+def tip_graph(repo: Path, rev: str, cfg: dict[str, str]) -> Iterator[TipGraph | None]:
+    """The graph committed at `rev`, as a temporary file for the length of the block.
+
+    A push is checked against the graph in the commit it publishes, so a graph
+    refreshed in the working tree and not committed does not count. When that
+    commit holds no readable database (an untracked graph, a Git LFS pointer, a
+    submodule, a path in another case), this yields the graph on disk, or None.
+    """
+    rel = graph_path(repo, cfg)
+    data = graph_blob(rev, rel)
+    fd, name = tempfile.mkstemp(suffix=".db")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data or b"")
+        graph = read_graph(Path(name)) if data is not None else None
+        yield TipGraph(rev, rel, Path(name), graph) if graph is not None else disk_graph(repo, rev, cfg)
+    finally:
+        os.unlink(name)
+
+
+class Verdict(NamedTuple):
+    """The mapped files a push publishes that no longer match their baselines."""
+
+    stale: list[str]  # repo-relative
+    nodes: list[str]  # the nodes anchored on those files
+    graph_rel: str
+
+
+def tip_stale(
+    tip: TipGraph,
+    root: str,
+    digests: Mapping[str, str],
+    fingerprints: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """The mapped files at one pushed commit that no longer match their baselines, repo-relative,
+    and the nodes anchored on them. `digests` are the anchored files' digests at that commit, and
+    `fingerprints` their comment-free digests (see `classify`)."""
+    split = classify(sorted(tip.graph.anchored), tip.graph.baselines, digests, fingerprints)
+    return [_root_to_rel(p, root) for p in split.stale], stale_nodes(tip.graph, split.stale)
+
+
+def stale_for_tips(repo: Path, revs: list[str]) -> Verdict | None:
+    """The stale mapped files for the commits a push publishes, or None when none has a graph.
+
+    Both gates use the rule in `tip_stale`, so they cannot disagree. Each commit is
+    checked against the graph `tip_graph` gives for it, and the result is the union
+    over the commits.
+    """
+    cfg = load_config(repo)
+    stale: set[str] = set()
+    nodes: set[str] = set()
+    graph_rel: str | None = None
+    for rev in dict.fromkeys(revs):
+        with tip_graph(repo, rev, cfg) as tip:
+            if tip is None:
+                continue
+            graph_rel = tip.rel
+            root = norm_root(cfg.get("root") or tip.graph.root)
+            files, on = tip_stale(
+                tip, root, repo_digests(tip.graph, root, [rev]), repo_fingerprints(tip.graph, root, [rev])
+            )
+            stale.update(files)
+            nodes.update(on)
+    if graph_rel is None:
+        return None
+    return Verdict(sorted(stale), sorted(nodes), graph_rel)
+
+
 class Findings(NamedTuple):
     """The three ways a change set can move the code away from the graph."""
 
@@ -1070,27 +1187,24 @@ def acknowledged(stale: list[str]) -> bool:
     afterwards. Naming the number makes the acknowledgement expire on its own.
     """
     ack = os.environ.get("KG_STALE_ACK", "").strip()
-    return ack.isdigit() and int(ack) == len(stale)
+    return ack.isascii() and ack.isdigit() and int(ack) == len(stale)
 
 
-def _emit_suspects(db: Path, digests: Mapping[str, str]) -> None:
+def head_blocks() -> bool:
+    """Without refs, stale files block on main, master or a detached HEAD, and only warn elsewhere."""
+    head = _git("symbolic-ref", "--quiet", "HEAD").strip()
+    return head in ("", "refs/heads/main", "refs/heads/master")
+
+
+def _suspect_line(db: Path, digests: Mapping[str, str]) -> tuple[int, str | None]:
+    """The suspect count for one pushed commit and the line that reports it, or None for no line."""
     # Catches everything here: an error that reached `main` would return 0 and
     # release a push the staleness gate blocked.
     try:
         count = suspect_count(read_requirement_links(db), digests)
-        if count:
-            sys.stderr.write(f"[codebase-kg] {suspect_text(count)}\n")
+        return count, (f"[codebase-kg] {suspect_text(count)}" if count else None)
     except Exception as exc:  # noqa: BLE001
-        sys.stderr.write(f"[codebase-kg] requirement check did not run: {exc}\n")
-
-
-def blocks_on(refs: list[tuple[str, str, str, str]]) -> bool:
-    """Stale files block a push to main or master, and only warn on any other branch."""
-    if refs:
-        targets = [remote for _lr, local, remote, _rs in refs if not _is_zero(local)]
-    else:
-        targets = [_git("symbolic-ref", "--quiet", "HEAD").strip()]
-    return any(not t or t in ("refs/heads/main", "refs/heads/master") for t in targets)
+        return 0, f"[codebase-kg] requirement check did not run: {exc}"
 
 
 def main() -> int:
@@ -1108,67 +1222,78 @@ def main() -> int:
 
 
 def _run() -> int:
+    """Run the check. Returns 1 only for unacknowledged stale mapped files."""
     if os.environ.get("SKIP_KG", "").strip():
         return 0
     repo = Path(_git("rev-parse", "--show-toplevel").strip() or ".").resolve()
     cfg = load_config(repo)
-    graph_rel = find_graph_rel(repo, cfg)
-    if graph_rel is None:
-        return 0  # no graph in this repo → nothing to check
-    graph = read_graph(repo / graph_rel)
-    if graph is None:
-        return 0  # unreadable store → stay silent rather than nag
-
-    # `root` is the committed, shared config in the graph itself; an optional
-    # per-dev .claude/codebase-kg.local.md may override it.
-    root = norm_root(cfg.get("root") or graph.root)
 
     # git feeds the pushed refs on stdin — that is the authoritative changeset.
-    # Only when stdin is empty (manual invocation) fall back to guessing a range.
+    # Only when stdin gives none, fall back to guessing a range.
     stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
     refs = parse_push_refs(stdin_text)
     if refs and not push_tips(refs):
         return 0  # only ref deletions: no commits are published
     if refs:
-        changed = changed_files_for_push(refs)
+        pairs = [
+            (local, changed_files_for_ref(local, remote))
+            for _lr, local, _rr, remote in refs
+            if not _is_zero(local)
+        ]
     else:
         rng = push_range()
         if rng is None:
             return 0  # nothing to compare against — advisory checks stay quiet
-        changed = changed_files(rng)
+        pairs = [("HEAD", changed_files(rng))]
 
-    candidates = drift_candidates(
-        changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt
-    )
-    # The pushed tips, so the digest is of what is being published rather than
-    # of whatever the working tree happens to hold. `HEAD` is the fallback for a
-    # manual run, where the range came from the upstream branch anyway.
-    current = digests_for(candidates, push_tips(refs) or ["HEAD"]) if candidates else {}
-    fingerprints = fingerprints_for(candidates, push_tips(refs) or ["HEAD"]) if candidates else {}
+    unmapped: dict[str, None] = {}
+    deleted: dict[str, None] = {}
+    drifted: dict[str, None] = {}
+    stale: dict[str, None] = {}
+    nodes: dict[str, None] = {}
+    graph_rel: str | None = None
+    suspect_lines: list[tuple[int, str]] = []
+    for rev, changed in pairs:
+        with tip_graph(repo, rev, cfg) if refs else nullcontext(disk_graph(repo, rev, cfg)) as tip:
+            if tip is None:
+                continue
+            root = norm_root(cfg.get("root") or tip.graph.root)
+            candidates = drift_candidates(
+                changed, root, tip.rel, tip.graph.anchored, tip.graph.covers, tip.graph.exempt
+            )
+            current = digests_for(candidates, [rev]) if candidates else {}
+            fingerprints = fingerprints_for(candidates, [rev]) if candidates else {}
+            found = analyze(
+                changed, root, tip.rel, tip.graph.anchored, tip.graph.covers, tip.graph.exempt,
+                tip.graph.baselines, current, fingerprints,
+            )
+            unmapped.update(dict.fromkeys(found.unmapped))
+            deleted.update(dict.fromkeys(found.deleted))
+            drifted.update(dict.fromkeys(found.drifted))
+            digests = repo_digests(tip.graph, root, [rev])
+            files, on = tip_stale(tip, root, digests, repo_fingerprints(tip.graph, root, [rev]))
+            stale.update(dict.fromkeys(files))
+            nodes.update(dict.fromkeys(on))
+            graph_rel = tip.rel
+            count, line = _suspect_line(tip.db, digests)
+            if line is not None:
+                suspect_lines.append((count, line))
 
-    findings = analyze(
-        changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt,
-        graph.baselines, current, fingerprints,
-    )
-
-    # The repo-wide pass, over every anchored file rather than the change set.
-    revs = push_tips(refs) or ["HEAD"]
-    digests = repo_digests(graph, root, revs)
-    split = classify(
-        sorted(graph.anchored), graph.baselines, digests, repo_fingerprints(graph, root, revs)
-    )
-    unacknowledged = bool(split.stale) and not acknowledged(split.stale)
-    blocked = unacknowledged and blocks_on(refs)
+    stale_list = list(stale)
+    unacknowledged = bool(stale_list) and not acknowledged(stale_list)
+    blocked = unacknowledged and (bool(refs) or head_blocks())
     if unacknowledged and not blocked:
         sys.stderr.write("[codebase-kg] Warning only: this push does not target main. Refresh the graph before the work merges.\n")
-
+    findings = Findings(list(unmapped), list(deleted), list(drifted))
+    if graph_rel is None:
+        graph_rel = graph_path(repo, cfg)
     if any(findings):
         _emit(findings, graph_rel, blocked=blocked)
-    if split.stale:
-        _emit_stale(split.stale, stale_nodes(graph, split.stale), graph_rel, root, blocked)
-    _emit_suspects(repo / graph_rel, digests)
+    if stale_list:
+        _emit_stale(stale_list, list(nodes), graph_rel, "", blocked)
+    if suspect_lines:
+        sys.stderr.write(max(suspect_lines, key=lambda item: item[0])[1] + "\n")
     return 1 if blocked else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

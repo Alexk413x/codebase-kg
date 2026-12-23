@@ -402,6 +402,7 @@ def test_an_unreadable_graph_allows_the_push(
 ) -> None:
     repo = _make_repo(tmp_path, drift=(KNOWN,))
     (repo / "knowledge" / "code_graph.db").write_text("junk", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "junk graph")
     payload = {"tool_name": "Bash", "tool_input": {"command": "git push"}, "cwd": str(repo)}
     _run_main(monkeypatch, json.dumps(payload))
     assert capsys.readouterr().out == ""

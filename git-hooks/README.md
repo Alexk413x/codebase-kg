@@ -57,8 +57,11 @@ itself got 113 stale files where the truth was 47.
 
 ## The one thing that blocks
 
-The gate applies to a push that targets `main` or `master`. On a push to any other branch, the
-hook reports the same stale files as a warning and exits 0.
+The gate applies to a push on every branch. The hook reads the refs that git lists on stdin, and
+checks each pushed commit against the graph committed in that same commit. When that commit holds no
+readable database (an untracked graph, a Git LFS pointer, a submodule, a path in another case), the
+hook uses the graph on disk. It checks the tip of each listed ref, so a tag or a new branch on an old
+commit with a stale graph is blocked, even when the remote already has that commit.
 
 `pre-push` exits non-zero when any **mapped file is stale**: its contents no longer match the digest
 recorded when the graph was built. The gate covers every stale file, including the files this push
@@ -69,6 +72,15 @@ A commit is provisional; a push is publication. The remote records the code, and
 the code at that point stays wrong for everyone who reads it. To push, refresh the graph first, or
 acknowledge the drift explicitly. In a repo that is kept current no file is stale and this hook is
 silent, so there is no habit of bypassing it to develop.
+
+## Without refs on stdin
+
+git lists no refs for a push with nothing to publish. A manual run has none, and neither does a hook
+that read stdin before the check. In that case the check compares `HEAD` against the graph on disk.
+It blocks only when the checked-out branch is `main` or `master`, or `HEAD` is detached. On any other
+branch it warns and exits 0.
+
+## The agent gate and the ways past
 
 Agents that run `git push` through Claude Code meet a `PreToolUse` hook first
 (`hooks/kg_push_gate.py`, see [hooks/README.md](../hooks/README.md#the-push-gate-pretooluse)). It
@@ -213,7 +225,7 @@ for candidate in "py -3" python3 python; do
   if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
 done
 if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
-  $PY "$(dirname "$0")/kg_pre_push.py" || exit $?
+  $PY "$(dirname "$0")/kg_pre_push.py" "$@" || exit $?
 fi
 ```
 
@@ -229,8 +241,12 @@ the call, capture the status and re-raise it at the end instead of exiting inlin
 
 ```sh
 kg_status=0
+PY=
+for candidate in "py -3" python3 python; do
+  if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
+done
 if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
-  $PY "$(dirname "$0")/kg_pre_push.py" || kg_status=$?
+  $PY "$(dirname "$0")/kg_pre_push.py" "$@" || kg_status=$?
 fi
 
 # ... the repo's own gates ...

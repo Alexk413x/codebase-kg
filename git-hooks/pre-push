@@ -33,4 +33,4 @@ for candidate in "py -3" python3 python; do
   if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
 done
 [ -n "$PY" ] || exit 0
-$PY "$DIR/kg_pre_push.py"
+$PY "$DIR/kg_pre_push.py" "$@"

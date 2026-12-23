@@ -78,6 +78,7 @@ class Push(NamedTuple):
     cwd: Path
     env: dict[str, str]
     deletes_only: bool = False
+    after_commit: bool = False  # an earlier part of the command runs `git commit`
 
 
 def _program(token: str) -> str:
@@ -208,6 +209,19 @@ def _pushes_nothing(args: list[str]) -> bool:
     return False
 
 
+def _subcommand(args: list[str]) -> int:
+    """The index of the subcommand in `git <args>`, or `len(args)` when there is none."""
+    i = 0
+    while i < len(args):
+        if args[i] == "-C" or args[i] in _GIT_OPTS_WITH_VALUE:
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            return i
+    return len(args)
+
+
 def _git_push(args: list[str], cwd: Path) -> tuple[Path, bool] | None:
     """The directory `git <args>` pushes from and whether it only deletes refs,
     or None when it is not a push.
@@ -257,7 +271,11 @@ def _inner_command(prog: str, rest: list[str]) -> str | None:
 
 
 def find_pushes(
-    command: str, cwd: Path, env: dict[str, str] | None = None, depth: int = 0
+    command: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    depth: int = 0,
+    commits: list[bool] | None = None,
 ) -> list[Push]:
     """Every `git push` in `command`, with the directory and env each one runs in.
 
@@ -268,6 +286,8 @@ def find_pushes(
     """
     pushes: list[Push] = []
     exported = dict(env or {})
+    # Shared with the inner commands, so a commit inside `bash -c` counts for a later push.
+    commits = [] if commits is None else commits
     for seg in _segments(command):
         i, prefix, wrapper, positionals = 0, {}, "", 0
         while i < len(seg):
@@ -299,13 +319,16 @@ def find_pushes(
                     name, _, value = token.partition("=")
                     exported[name] = value
         elif prog == "git":
+            sub = _subcommand(rest)
+            if rest[sub : sub + 1] == ["commit"]:
+                commits.append(True)
             push = _git_push(rest, cwd)
             if push is not None:
-                pushes.append(Push(push[0], {**exported, **prefix}, push[1]))
+                pushes.append(Push(push[0], {**exported, **prefix}, push[1], bool(commits)))
         elif depth < _MAX_DEPTH:
             inner = _inner_command(prog, rest)
             if inner is not None:
-                pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1)
+                pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1, commits)
     return pushes
 
 
@@ -334,22 +357,18 @@ def _load_checker():
 def stale_files(repo: Path) -> tuple[list[str], str] | None:
     """Repo-relative stale mapped files and the graph path, or None.
 
-    None means nothing to gate: no graph, or an unreadable one. The comparison is
-    the pre-push hook's, against `HEAD`. The checker reads git from the working
-    directory, so this moves there first.
+    The rule is the pre-push hook's (`stale_for_tips`) on the committed `HEAD`, so a
+    refreshed graph that is not committed does not clear the block. When `HEAD` holds
+    no readable graph, the one on disk is used. None means nothing to gate: no graph,
+    or an unreadable one.
     """
     checker = _load_checker()
-    os.chdir(repo)
-    cfg = checker.load_config(repo)
-    graph_rel = checker.find_graph_rel(repo, cfg)
-    if graph_rel is None:
-        return None
-    graph = checker.read_graph(repo / graph_rel)
-    if graph is None:
-        return None
-    root = checker.norm_root(cfg.get("root") or graph.root)
-    split = checker.repo_staleness(graph, root, ["HEAD"])
-    return [checker._root_to_rel(p, root) for p in split.stale], graph_rel
+    checker.GIT_CWD = str(repo)
+    try:
+        verdict = checker.stale_for_tips(repo, ["HEAD"])
+    finally:
+        checker.GIT_CWD = None
+    return None if verdict is None else (verdict.stale, verdict.graph_rel)
 
 
 def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
@@ -365,7 +384,15 @@ def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
     return False
 
 
-def deny_reason(stale: list[str], graph_rel: str) -> str:
+def deny_reason(stale: list[str], graph_rel: str, commits: bool = False) -> str:
+    """What the agent is told. `commits` is True when the same command also commits: the gate
+    reads the commits as they are before the command runs, so the commit in it does not count."""
+    same_command = (
+        "This command also commits. The gate read the commits before the command ran, so that "
+        "commit does not count. Run the refresh and the commit in one command, then the push in a "
+        "later command.\n"
+        if commits else ""
+    )
     shown = "\n".join(f"  ~ {p}" for p in stale[:LIST_CAP])
     more = f"\n  ... and {len(stale) - LIST_CAP} more" if len(stale) > LIST_CAP else ""
     return (
@@ -375,6 +402,7 @@ def deny_reason(stale: list[str], graph_rel: str) -> str:
         "1. Run /codebase-kg:refresh.\n"
         f"2. Commit {graph_rel}.\n"
         "3. Run git push again.\n\n"
+        f"{same_command}"
         f"To accept this drift on purpose, prefix the push: KG_STALE_ACK={len(stale)} git push ... "
         "--no-verify does not skip this check."
     )
@@ -411,7 +439,7 @@ def _run(data: dict[str, object]) -> None:
         stale, graph_rel = result
         if allowed_by_env(push.env, len(stale)):
             continue
-        emit_deny(deny_reason(stale, graph_rel))
+        emit_deny(deny_reason(stale, graph_rel, push.after_commit))
         return
 
 

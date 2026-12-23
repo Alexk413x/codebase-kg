@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from codebase_kg import build as build_cli
 from codebase_kg import cli, codec, export
 from codebase_kg.models import (
     Anchor,
@@ -461,3 +462,13 @@ def test_an_unexpected_error_is_reported_with_its_type(
     monkeypatch.setattr(export.codec, "to_dict", fail)
 
     _assert_refused(db, capsys, "RuntimeError", "encoder failed")
+
+
+def test_a_second_build_from_one_edited_export_writes(db: Path, tmp_path: Path) -> None:
+    doc_path = tmp_path / "export.json"
+    doc = json.loads(_export(db))
+    doc["codebase"] = "edited"
+    doc_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    assert build_cli.main([str(doc_path), "-o", str(db)]) == 0
+    assert build_cli.main([str(doc_path), "-o", str(db)]) == 0

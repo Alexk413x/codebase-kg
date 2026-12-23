@@ -133,7 +133,7 @@ override for anyone who has the package locally.
     if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
   done
   if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
-    $PY "$(dirname "$0")/kg_pre_push.py" || exit $?
+    $PY "$(dirname "$0")/kg_pre_push.py" "$@" || exit $?
   fi
   ```
   The `py` launcher comes first because `python3` on Windows can be a Microsoft Store stub that

@@ -17,6 +17,30 @@ All notable changes to the `codebase-kg` plugin.
   A git hook copy from before this change reads a comment-free baseline as drift. Run
   `/codebase-kg:setup` in each repo to update the copy before the next build there.
   Files with an f-string, and files with a bare carriage return, keep the raw digest.
+- The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It reads
+  the refs git lists on stdin, and each commit's graph from that commit. When the commit holds no
+  readable database (an untracked graph, a Git LFS pointer, a submodule, a path in another case), it
+  reads the graph on disk. Run `/codebase-kg:setup` in each repo to update the installed checker.
+  That disk graph belongs to the checkout, so it can block a fresh branch in a Git LFS repo, or a
+  tag or branch on a commit from before the graph existed. `KG_STALE_ACK` accepts it.
+- The check reads the tip of each ref git lists. A tag or a new branch on an old commit whose graph
+  is stale is blocked, even when a later commit refreshed the graph and the remote already has the
+  old commit. `KG_STALE_ACK` accepts it.
+- With no refs on stdin, the rule is unchanged: the check reads `HEAD` and blocks only on `main`,
+  `master` or a detached `HEAD`. This covers a push with nothing to publish, a manual run, and a hook
+  that read stdin before the check.
+- The agent push gate reads the graph from the committed `HEAD`, as the git hook does. A refreshed
+  graph that is not committed does not clear the block. When `HEAD` holds no readable graph, the gate
+  reads the one on disk. A command that commits and then pushes is still denied, and the deny says the
+  commit in that command does not count.
+- The agent push gate and the git hook differ for a push of a clean tag while `HEAD` is stale: the
+  hook allows it, because it checks only the commits published, and the gate denies it, because it
+  checks `HEAD` on every push. A stale graph blocks every push through the gate.
+- A stored `covers` or `exempt` value is one glob per line. A comma or a leading `#` is part of the glob.
+
+### Fixed
+
+- A `KG_STALE_ACK` with a non-ASCII digit no longer opens the git pre-push check.
 
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 
