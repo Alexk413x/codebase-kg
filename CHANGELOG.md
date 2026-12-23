@@ -21,6 +21,8 @@ All notable changes to the `codebase-kg` plugin.
   the refs git lists on stdin, and each commit's graph from that commit. When the commit holds no
   readable database (an untracked graph, a Git LFS pointer, a submodule, a path in another case), it
   reads the graph on disk. Run `/codebase-kg:setup` in each repo to update the installed checker.
+  That disk graph belongs to the checkout, so it can block a fresh branch in a Git LFS repo, or a
+  tag or branch on a commit from before the graph existed. `KG_STALE_ACK` accepts it.
 - The check reads the tip of each ref git lists. A tag or a new branch on an old commit whose graph
   is stale is blocked, even when a later commit refreshed the graph and the remote already has the
   old commit. `KG_STALE_ACK` accepts it.

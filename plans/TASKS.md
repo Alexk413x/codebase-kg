@@ -2,8 +2,6 @@
 
 ## In progress
 
-- 2026-12-23, branch `fix/push-split` (PR 1 split): git hook checks the refs on stdin on every branch, each commit's graph from that commit, and returns without checking when git has nothing to publish; agent gate reads the committed `HEAD` graph; KG_STALE_ACK digit fix in the hook; glob parsing one per line; absolute `graph_path`; disk graph when the commit has no readable one; main's rule when stdin gives no refs; commit warning from the parsed command. Check: `mcp/tests/test_pre_push.py::test_without_refs_the_checked_out_branch_decides` and `mcp/tests/test_push_regressions.py` pass, full suite passes.
-
 ## Planned
 
 - Push checks, one acknowledgement (own PR): the git hook counts the stale files of the pushed commits and the agent gate counts those of `HEAD`, so for a push of another branch one `KG_STALE_ACK=<n>` cannot satisfy both when the counts differ. The gate needs the refs from the command. Check: with `HEAD` 1 file stale and branch `o` 2 files stale, one value lets `git push origin o` pass the gate and the hook.
@@ -21,6 +19,7 @@
 
 ## Done
 
+- 2026-12-23 11:40 PR #36, branch `fix/push-split`: the git hook checks the pushed commits on every branch, both gates read the committed `HEAD` graph with a disk fallback, and a push with no refs keeps the previous rule. Evidence: `mcp` pytest 4793 passed, 28 skipped, 5 deselected; stale and fresh pushes run through the shipped hooks against a bare remote on `main` and on the branch.
 - 2026-12-23 PR #35, branch `fix/graph-merge`: `kg_cli.py merge` merges two graph versions by node. Changes to different nodes merge; a node both sides changed stops the merge and is named, with nothing written. Evidence: `mcp` pytest 4751 passed, 28 skipped, 1 failed (`test_sessions` grace period, also on `main`); `test_graph_merge.py` 19 passed; pyright 0; ruff clean.
 
 - 2026-12-22 PR #34, branch `fix/comment-fingerprint`: a comment-only edit to a `.py` file is not drift; builds upgrade matching raw baselines to the comment-free digest. Evidence: `mcp` pytest 4732 passed, 28 skipped, 1 failed (`test_sessions` grace period, also on `main`); pyright 0 errors; ruff clean; `test_comment_fingerprint.py` 27 tests. Known limit: requirement-link fingerprints still use raw digests; an old git hook copy reads a comment-free baseline as drift until `/codebase-kg:setup` runs.
