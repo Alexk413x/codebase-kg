@@ -1072,3 +1072,13 @@ def test_the_committed_v3_fixture_reads_with_empty_fields(built_fixtures: Path) 
     assert node["requirements"] == [] and node["known_issues"] == []
     assert stats["requirements"]["total"] == 0
     assert report["requirement_issues"] == []
+
+
+def test_stats_ignores_a_comment_only_edit(graph: CodeGraph) -> None:
+    source_root = graph.path.parent.parent / "src"
+    adder = source_root / "adder.py"
+    adder.write_bytes(adder.read_bytes() + b"# a note\n")
+
+    out = tools.kg_stats(graph)
+
+    assert out["staleness"]["stale_nodes"] == 0

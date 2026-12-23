@@ -176,3 +176,44 @@ def test_the_hook_drift_check_ignores_a_comment_only_edit() -> None:
         {"pkg/mod.py": hook.comment_free_sha("pkg/mod.py", after)},
     )
     assert findings.drifted == []
+
+
+def test_a_bare_carriage_return_takes_the_raw_digest() -> None:
+    before = b"# c\rLIMIT = 1\n"
+    after = b"# c\rLIMIT = 999\n"
+    assert comment_free_sha("m.py", before) == content_sha(before)
+    assert comment_free_sha("m.py", before) != comment_free_sha("m.py", after)
+
+
+def test_a_hash_inside_an_fstring_takes_the_raw_digest() -> None:
+    data = b'x = f"a # {y}"  # why\n'
+    assert comment_free_sha("m.py", data) == content_sha(data)
+
+
+def test_an_fstring_without_a_hash_is_comment_free() -> None:
+    assert _comment_free(b'x = f"{y}"  # why\n') == _comment_free(b'x = f"{y}"\n')
+
+
+def test_a_comment_added_as_the_last_line_without_a_newline_is_a_comment_edit() -> None:
+    assert _comment_free(b"x = 1\n# note") == _comment_free(b"x = 1\n")
+
+
+def test_an_unknown_coding_declaration_does_not_raise() -> None:
+    data = b"# coding: idna\nx = 1\n"
+    assert isinstance(comment_free_sha("m.py", data), str)
+
+
+def test_the_hook_reads_the_committed_blob_comment_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    hook = _hook()
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "mod.py").write_bytes(SOURCE)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "mod.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"],
+        check=True,
+    )
+    monkeypatch.setattr(hook, "GIT_CWD", str(tmp_path))
+    assert hook.blob_fingerprints(["HEAD:mod.py"]) == {"HEAD:mod.py": comment_free_sha("mod.py", SOURCE)}
+    assert hook.blob_fingerprints(["HEAD:mod.py"]) != {"HEAD:mod.py": content_sha(SOURCE)}

@@ -10,6 +10,9 @@ All notable changes to the `codebase-kg` plugin.
   ignore comments; a shebang, a coding declaration on the first two lines and a `# type:` comment
   still count. Docstrings still count. Builds upgrade a baseline the file still matches to the
   comment-free digest, so an existing graph needs one build before its comment edits are exempt.
+  A git hook copy from before this change reads a comment-free baseline as drift. Run
+  `/codebase-kg:setup` in each repo to update the copy before the next build there.
+  Files with an f-string, and files with a bare carriage return, keep the raw digest.
 
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 

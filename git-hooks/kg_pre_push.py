@@ -147,8 +147,11 @@ def comment_free_sha(path: str, data: bytes) -> str:
     reads its docstring. A shebang, a coding declaration on line 1 or 2, and a
     `# type:` comment stay too: each one changes how the file runs or checks.
 
-    Anything the tokenizer rejects, and any file that is not `.py`, takes the raw
-    digest. That is the stricter answer, never a looser one.
+    Anything the rule cannot read the same way on every Python, takes the raw
+    digest instead, which is the stricter answer: a file that is not `.py`, a file
+    the tokenizer rejects, a file with a bare carriage return, and a file with an
+    f-string (3.12 tokenizes those differently from 3.9, so one interpreter's
+    comment-free digest would not match the other's).
 
     `git-hooks/kg_pre_push.py` carries a copy of this rule, and
     `tests/test_hook_parity.py` asserts the two agree.
@@ -159,32 +162,61 @@ def comment_free_sha(path: str, data: bytes) -> str:
     try:
         encoding, _ = tokenize.detect_encoding(io.BytesIO(folded).readline)
         text = folded.decode(encoding)
-        comments = [
-            tok
-            for tok in tokenize.generate_tokens(io.StringIO(text).readline)
-            if tok.type == tokenize.COMMENT
-        ]
-    except (SyntaxError, tokenize.TokenError, UnicodeDecodeError, LookupError):
+        if "\r" in text:
+            return content_sha(data)
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        if _has_hash_in_fstring(tokens):
+            return content_sha(data)
+        comments = [tok for tok in tokens if tok.type == tokenize.COMMENT]
+        # Each entry keeps its own line ending, so dropping the last line, which has
+        # none, leaves the line before it with its newline.
+        entries = [line + "\n" for line in text.split("\n")[:-1]] + [text.split("\n")[-1]]
+        dropped: set[int] = set()
+        for tok in comments:
+            row, col = tok.start
+            keep = (
+                (row == 1 and tok.string.startswith("#!"))
+                or (row <= 2 and _CODING_COMMENT.match(tok.string) is not None)
+                or _TYPE_COMMENT.match(tok.string) is not None
+            )
+            if keep:
+                continue
+            line = entries[row - 1]
+            before = line[:col]
+            if before.strip():
+                entries[row - 1] = before.rstrip() + line[len(line.rstrip("\n")) :]
+            else:
+                dropped.add(row - 1)
+        kept = "".join(e for i, e in enumerate(entries) if i not in dropped)
+        return content_sha(kept.encode(encoding))
+    except (SyntaxError, tokenize.TokenError, UnicodeError, LookupError, ValueError):
         return content_sha(data)
-    lines = text.split("\n")
-    dropped: set[int] = set()
-    for tok in comments:
-        row, col = tok.start
-        keep = (
-            (row == 1 and tok.string.startswith("#!"))
-            or (row <= 2 and _CODING_COMMENT.match(tok.string) is not None)
-            or _TYPE_COMMENT.match(tok.string) is not None
-        )
-        if keep:
-            continue
-        before = lines[row - 1][:col]
-        if before.strip():
-            lines[row - 1] = before.rstrip()
-        else:
-            dropped.add(row)
-    kept = "\n".join(line for i, line in enumerate(lines, 1) if i not in dropped)
-    return content_sha(kept.encode(encoding))
-# --- end verbatim copy -------------------------------------------------------
+
+
+def _has_hash_in_fstring(tokens: list[tokenize.TokenInfo]) -> bool:
+    """Whether a `#` sits inside an f-string, where 3.9 and 3.12+ tokenize differently.
+
+    On 3.9 an f-string is one STRING token, so a `#` in its braces is text. On 3.12+
+    the same `#` is a COMMENT token between FSTRING_START and FSTRING_END, or a
+    `#` in FSTRING_MIDDLE. An f-string without a `#` reads the same on both.
+    """
+    depth = 0
+    for tok in tokens:
+        if tok.type == tokenize.STRING and _F_PREFIX.match(tok.string) and "#" in tok.string:
+            return True
+        if tok.type == _FSTRING_START:
+            depth += 1
+        elif tok.type == _FSTRING_END:
+            depth -= 1
+        elif depth and (tok.type == tokenize.COMMENT or (tok.type == _FSTRING_MIDDLE and "#" in tok.string)):
+            return True
+    return False
+
+
+_F_PREFIX = re.compile(r"[rRbBuU]*[fF]")
+_FSTRING_START = getattr(tokenize, "FSTRING_START", -1)
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
+_FSTRING_END = getattr(tokenize, "FSTRING_END", -1)
 
 
 def blob_digests(specs: list[str]) -> dict[str, str]:
