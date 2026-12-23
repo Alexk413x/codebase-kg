@@ -59,6 +59,7 @@ from kg_pre_push import (
     digests_for,
     drift_candidates,
     find_graph_rel,
+    fingerprints_for,
     load_config,
     norm_root,
     parse_name_status,
@@ -118,9 +119,10 @@ def _run() -> None:
         )
         # `""` as the rev means the index: `:path` is the staged blob.
         current = digests_for(candidates, [""]) if candidates else {}
+        fingerprints = fingerprints_for(candidates, [""]) if candidates else {}
         findings = analyze(
             changed, root, graph_rel, graph.anchored, graph.covers, graph.exempt,
-            graph.baselines, current,
+            graph.baselines, current, fingerprints,
         )
         if any(findings):
             # `_emit` takes the action, so the header names this change set rather

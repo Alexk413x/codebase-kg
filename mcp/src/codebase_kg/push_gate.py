@@ -189,7 +189,7 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
     except ValueError:
         return {}
     commits = re.search(r"\bcommit\b", command) is not None
-    checked: dict[tuple[Path, tuple[str, ...]], tuple[list[str], str] | None] = {}
+    checked: dict[Path, tuple[list[str], str] | None] = {}
     skips: list[Found] = []
     for push in pushes:
         if push.deletes_only:
@@ -197,10 +197,9 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
         repo = script._repo_root(push.cwd)
         if repo is None:
             continue
-        revs = tuple(script.push_revs(push))
-        if (repo, revs) not in checked:
-            checked[(repo, revs)] = stale_files(repo, list(revs))
-        found = checked[(repo, revs)]
+        if repo not in checked:
+            checked[repo] = stale_files(repo, ["HEAD"])
+        found = checked[repo]
         if found is None or not found[0]:
             continue
         if seen is not None:

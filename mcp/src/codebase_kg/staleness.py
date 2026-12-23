@@ -35,7 +35,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .writer import file_sha
+from .writer import file_fingerprint, file_sha
 
 # Annotation-only: a runtime import of models or upgrade closes an import cycle
 # through links.
@@ -67,6 +67,7 @@ def classify(
     anchored: Iterable[str],
     baselines: Mapping[str, str],
     current: Mapping[str, str],
+    fingerprints: Mapping[str, str] | None = None,
 ) -> Staleness:
     """Split every anchored path into stale / unbaselined / unreadable.
 
@@ -78,10 +79,16 @@ def classify(
 
     Both digests must come from `content_sha` — see this module's docstring for
     what happens when one side hashes raw bytes instead.
+
+    `fingerprints` maps the same paths to the comment-free digest (`comment_free_sha`).
+    A baseline matches when it equals either digest, so a comment-only edit does not
+    read as drift. A baseline recorded before comments were ignored still matches on
+    its raw digest. Without `fingerprints` only the raw digest counts.
     """
     stale: list[str] = []
     unbaselined: list[str] = []
     unreadable: list[str] = []
+    fingerprints = fingerprints or {}
     for path in sorted(set(anchored)):
         now = current.get(path)
         recorded = baselines.get(path)
@@ -89,7 +96,7 @@ def classify(
             unreadable.append(path)
         elif not recorded:
             unbaselined.append(path)
-        elif now != recorded:
+        elif recorded != now and recorded != fingerprints.get(path):
             stale.append(path)
     return Staleness(stale, unbaselined, unreadable)
 
@@ -109,6 +116,16 @@ def digest_tree(anchored: Iterable[str], base: Path) -> dict[str, str]:
         sha = file_sha(base / path)
         if sha is not None:
             out[path] = sha
+    return out
+
+
+def fingerprint_tree(anchored: Iterable[str], base: Path) -> dict[str, str]:
+    """The comment-free digest of each anchored file that reads, the `fingerprints` of `classify`."""
+    out: dict[str, str] = {}
+    for path in anchored:
+        found = file_fingerprint(base / path, path)
+        if found is not None:
+            out[path] = found[1]
     return out
 
 

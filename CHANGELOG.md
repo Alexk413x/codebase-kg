@@ -4,19 +4,34 @@ All notable changes to the `codebase-kg` plugin.
 
 ## Unreleased
 
+### Added
+
+- `kg_cli.py merge` merges two versions of a graph node by node. Changes to different nodes merge; a node both sides changed differently stops the merge and is named.
+
 ### Changed
 
-- The push check blocks a stale push on every branch, not only `main` and `master`. It reads the graph
-  from each commit being pushed, so a refreshed graph that is not committed does not clear the push.
-  The git hook and the agent gate share one rule, and the gate's answer for each push form matches the hook's.
-- `git push` with `--all`, `--tags`, `--mirror`, `src:dst` or `+src` is checked against the commits it
-  publishes, not against `HEAD`.
+- The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It checks the
+  exact refs git lists on stdin, and reads each commit's graph from that commit, so a refreshed graph that is
+  not committed does not clear the push. A push that publishes no stale commit is not blocked.
+- The agent push gate checks `HEAD` for every push, as before, and reads the graph from the committed `HEAD`.
+  It does not yet follow the refs a command names, so a push of a clean tag while `HEAD` is stale is denied
+  by the gate and allowed by the git hook.
 - A command that refreshes and commits the graph and then pushes is still denied, and the deny says the
   commit in that command does not count.
 - A stored `covers` or `exempt` pattern is one glob per line. Commas and a leading `#` are part of the glob.
 
+- A comment-only edit to a Python file no longer marks it stale. Baselines for `.py` files
+  ignore comments; a shebang, a coding declaration on the first two lines and a `# type:` comment
+  still count. Docstrings still count. Builds upgrade a baseline the file still matches to the
+  comment-free digest, so an existing graph needs one build before its comment edits are exempt.
+  A git hook copy from before this change reads a comment-free baseline as drift. Run
+  `/codebase-kg:setup` in each repo to update the copy before the next build there.
+  Files with an f-string, and files with a bare carriage return, keep the raw digest.
+
 ### Fixed
 
+- A push to another remote, a deleted remote branch, or a stale remote-tracking ref is checked on the commit
+  being pushed, not on what the remote happens to hold.
 - A `KG_STALE_ACK` of a non-ASCII digit no longer opens the pre-push check.
 - A commit on the second line of a command is found by the commit check.
 - A `cd` inside `( )` no longer moves the folder of later pushes in the command.

@@ -196,6 +196,12 @@ def _fake_git(repo: Path, diff_output: str = ""):
     return fake_git
 
 
+@pytest.fixture(autouse=True)
+def _fingerprints_read_the_same_blobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fixtures' files have no comments, so each comment-free digest is its raw digest."""
+    monkeypatch.setattr(g, "blob_fingerprints", lambda specs: g.blob_digests(specs))
+
+
 def _fake_blobs(by_path: dict[str, str]):
     """Serve `<rev>:<repo-relative-path>` specs from a path -> digest map.
 

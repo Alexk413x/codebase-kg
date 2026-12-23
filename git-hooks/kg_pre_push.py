@@ -69,6 +69,7 @@ Config (optional), from `.claude/codebase-kg.local.md` in the repo root:
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import posixpath
 import re
@@ -76,6 +77,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -133,8 +135,110 @@ def content_sha(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
+# --- comment-free digest (verbatim copy of codebase_kg/writer.comment_free_sha)
+_CODING_COMMENT = re.compile(r"#.*coding[:=]")
+_TYPE_COMMENT = re.compile(r"#\s*type:")
+
+
+def comment_free_sha(path: str, data: bytes) -> str:
+    """SHA-256 of a Python file with its comments removed, else `content_sha(data)`.
+
+    A comment is not a behaviour, so deleting one must not mark its file stale.
+    A comment-only line goes entirely; a comment after code is cut off the line.
+    Everything else stays byte for byte, docstrings included, because a tool
+    reads its docstring. A shebang, a coding declaration on line 1 or 2, and a
+    `# type:` comment stay too: each one changes how the file runs or checks.
+
+    Anything the rule cannot read the same way on every Python, takes the raw
+    digest instead, which is the stricter answer: a file that is not `.py`, a file
+    the tokenizer rejects, a file with a bare carriage return, and a file with an
+    f-string (3.12 tokenizes those differently from 3.9, so one interpreter's
+    comment-free digest would not match the other's).
+
+    `git-hooks/kg_pre_push.py` carries a copy of this rule, and
+    `tests/test_hook_parity.py` asserts the two agree.
+    """
+    if not path.endswith(".py"):
+        return content_sha(data)
+    folded = data.replace(b"\r\n", b"\n")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(folded).readline)
+        text = folded.decode(encoding)
+        if "\r" in text:
+            return content_sha(data)
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        if _has_hash_in_fstring(tokens):
+            return content_sha(data)
+        comments = [tok for tok in tokens if tok.type == tokenize.COMMENT]
+        # Each entry keeps its own line ending, so dropping the last line, which has
+        # none, leaves the line before it with its newline.
+        entries = [line + "\n" for line in text.split("\n")[:-1]] + [text.split("\n")[-1]]
+        dropped: set[int] = set()
+        for tok in comments:
+            row, col = tok.start
+            keep = (
+                (row == 1 and tok.string.startswith("#!"))
+                or (row <= 2 and _CODING_COMMENT.match(tok.string) is not None)
+                or _TYPE_COMMENT.match(tok.string) is not None
+            )
+            if keep:
+                continue
+            line = entries[row - 1]
+            before = line[:col]
+            if before.strip():
+                entries[row - 1] = before.rstrip() + line[len(line.rstrip("\n")) :]
+            else:
+                dropped.add(row - 1)
+        kept = "".join(e for i, e in enumerate(entries) if i not in dropped)
+        return content_sha(kept.encode(encoding))
+    except (SyntaxError, tokenize.TokenError, UnicodeError, LookupError, ValueError):
+        return content_sha(data)
+
+
+def _has_hash_in_fstring(tokens: list[tokenize.TokenInfo]) -> bool:
+    """Whether a `#` sits inside an f-string, where 3.9 and 3.12+ tokenize differently.
+
+    On 3.9 an f-string is one STRING token, so a `#` in its braces is text. On 3.12+
+    the same `#` is a COMMENT token between FSTRING_START and FSTRING_END, or a
+    `#` in FSTRING_MIDDLE. An f-string without a `#` reads the same on both.
+    """
+    depth = 0
+    for tok in tokens:
+        if tok.type == tokenize.STRING and _F_PREFIX.match(tok.string) and "#" in tok.string:
+            return True
+        if tok.type == _FSTRING_START:
+            depth += 1
+        elif tok.type == _FSTRING_END:
+            depth -= 1
+        elif depth and (tok.type == tokenize.COMMENT or (tok.type == _FSTRING_MIDDLE and "#" in tok.string)):
+            return True
+    return False
+
+
+_F_PREFIX = re.compile(r"[rRbBuU]*[fF]")
+_FSTRING_START = getattr(tokenize, "FSTRING_START", -1)
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
+_FSTRING_END = getattr(tokenize, "FSTRING_END", -1)
+
+
 def blob_digests(specs: list[str]) -> dict[str, str]:
     """SHA-256 of each `<rev>:<path>` blob, skipping any git cannot resolve.
+
+    See `_blobs` for how the blobs are read.
+    """
+    return {spec: content_sha(data) for spec, data in _blobs(specs).items()}
+
+
+def blob_fingerprints(specs: list[str]) -> dict[str, str]:
+    """The comment-free digest of each `<rev>:<path>` blob, as `blob_digests` reads them."""
+    return {
+        spec: comment_free_sha(spec.split(":", 1)[1], data)
+        for spec, data in _blobs(specs).items()
+    }
+
+
+def _blobs(specs: list[str]) -> dict[str, bytes]:
+    """The content of each `<rev>:<path>` blob, skipping any git cannot resolve.
 
     One `git cat-file --batch` for the whole set rather than a process per file:
     this runs while someone is waiting on a commit or a push, and a change set
@@ -174,7 +278,7 @@ def blob_digests(specs: list[str]) -> dict[str, str]:
             size = int(header[2])
         except ValueError:
             break  # desynced from the stream — stop rather than misalign
-        result[spec] = content_sha(out[pos : pos + size])
+        result[spec] = out[pos : pos + size]
         pos += size + 1  # git writes a newline after the content
     return result
 
@@ -187,13 +291,22 @@ def digests_for(paths: list[str], revs: list[str]) -> dict[str, str]:
     tree and report drift on files the push does not touch. `""` as a rev means
     the index — `:path` is the staged blob, which is what a commit will contain.
     """
+    return _digests_by_path(paths, revs, blob_digests)
+
+
+def fingerprints_for(paths: list[str], revs: list[str]) -> dict[str, str]:
+    """The comment-free digest per repo-relative path, read the same way as `digests_for`."""
+    return _digests_by_path(paths, revs, blob_fingerprints)
+
+
+def _digests_by_path(paths: list[str], revs: list[str], digest) -> dict[str, str]:
     out: dict[str, str] = {}
     for rev in revs:
         todo = [p for p in paths if p not in out]
         if not todo:
             break
         by_spec = {f"{rev}:{p}": p for p in todo}
-        for spec, sha in blob_digests(list(by_spec)).items():
+        for spec, sha in digest(list(by_spec)).items():
             out[by_spec[spec]] = sha
     return out
 
@@ -395,18 +508,32 @@ class Staleness(NamedTuple):
     unreadable: list[str]
 
 
-def classify(anchored, baselines, current):
+def classify(
+    anchored: Iterable[str],
+    baselines: Mapping[str, str],
+    current: Mapping[str, str],
+    fingerprints: Mapping[str, str] | None = None,
+) -> Staleness:
     """Split every anchored path into stale / unbaselined / unreadable.
 
-    Both digests must come from `content_sha`; hashing raw bytes on either side
-    reports drift on every text file of a Windows checkout.
+    `anchored` is every path the graph anchors on, relative to the graph's root.
+    `baselines` maps those paths to the digest recorded when the graph was built
+    (SCHEMA.md §6.3). `current` maps them to the digest the source carries now;
+    a path missing from it could not be read, which is never the same answer as
+    unchanged.
+
+    Both digests must come from `content_sha` — see this module's docstring for
+    what happens when one side hashes raw bytes instead.
+
+    `fingerprints` maps the same paths to the comment-free digest (`comment_free_sha`).
+    A baseline matches when it equals either digest, so a comment-only edit does not
+    read as drift. A baseline recorded before comments were ignored still matches on
+    its raw digest. Without `fingerprints` only the raw digest counts.
     """
-    # Annotated, unlike the other vendored helpers: local annotations are never
-    # evaluated, so they cost nothing here, and the parity test compares
-    # statements — an unannotated copy reads as drift from the package's.
     stale: list[str] = []
     unbaselined: list[str] = []
     unreadable: list[str] = []
+    fingerprints = fingerprints or {}
     for path in sorted(set(anchored)):
         now = current.get(path)
         recorded = baselines.get(path)
@@ -414,7 +541,7 @@ def classify(anchored, baselines, current):
             unreadable.append(path)
         elif not recorded:
             unbaselined.append(path)
-        elif now != recorded:
+        elif recorded != now and recorded != fingerprints.get(path):
             stale.append(path)
     return Staleness(stale, unbaselined, unreadable)
 
@@ -719,6 +846,12 @@ def repo_digests(graph: Graph, root: str, revs: list[str]) -> dict[str, str]:
     return {by_rel[rel]: sha for rel, sha in digests_for(list(by_rel), revs).items()}
 
 
+def repo_fingerprints(graph: Graph, root: str, revs: list[str]) -> dict[str, str]:
+    """`repo_digests` for the comment-free digests, keyed by anchor path."""
+    by_rel = {_root_to_rel(p, root): p for p in sorted(graph.anchored)}
+    return {by_rel[rel]: sha for rel, sha in fingerprints_for(list(by_rel), revs).items()}
+
+
 def repo_staleness(graph: Graph, root: str, revs: list[str]) -> Staleness:
     """Every anchored file in the repo against its baseline, read out of git.
 
@@ -726,7 +859,12 @@ def repo_staleness(graph: Graph, root: str, revs: list[str]) -> Staleness:
     file that drifts and is never re-derived is named once and then never again;
     this compares the whole map, so stale files cannot go quiet by being old.
     """
-    return classify(sorted(graph.anchored), graph.baselines, repo_digests(graph, root, revs))
+    return classify(
+        sorted(graph.anchored),
+        graph.baselines,
+        repo_digests(graph, root, revs),
+        repo_fingerprints(graph, root, revs),
+    )
 
 
 def stale_nodes(graph: Graph, paths: list[str]) -> list[str]:
@@ -799,10 +937,16 @@ class Verdict(NamedTuple):
     graph_rel: str
 
 
-def tip_stale(tip: TipGraph, root: str, digests: Mapping[str, str]) -> tuple[list[str], list[str]]:
+def tip_stale(
+    tip: TipGraph,
+    root: str,
+    digests: Mapping[str, str],
+    fingerprints: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     """The mapped files at one pushed commit that no longer match their baselines, repo-relative,
-    and the nodes anchored on them. `digests` are the anchored files' digests at that commit."""
-    split = classify(sorted(tip.graph.anchored), tip.graph.baselines, digests)
+    and the nodes anchored on them. `digests` are the anchored files' digests at that commit, and
+    `fingerprints` their comment-free digests (see `classify`)."""
+    split = classify(sorted(tip.graph.anchored), tip.graph.baselines, digests, fingerprints)
     return [_root_to_rel(p, root) for p in split.stale], stale_nodes(tip.graph, split.stale)
 
 
@@ -823,7 +967,9 @@ def stale_for_tips(repo: Path, revs: list[str]) -> Verdict | None:
                 continue
             graph_rel = tip.rel
             root = norm_root(cfg.get("root") or tip.graph.root)
-            files, on = tip_stale(tip, root, repo_digests(tip.graph, root, [rev]))
+            files, on = tip_stale(
+                tip, root, repo_digests(tip.graph, root, [rev]), repo_fingerprints(tip.graph, root, [rev])
+            )
             stale.update(files)
             nodes.update(on)
     if graph_rel is None:
@@ -873,18 +1019,21 @@ def analyze(
     exempt: list[str] | None = None,
     baselines: dict[str, str] | None = None,
     current: dict[str, str] | None = None,
+    fingerprints: dict[str, str] | None = None,
 ) -> Findings:
     """Split the changeset into unmapped / deleted / drifted.
 
     `baselines` maps a root-relative path to the digest recorded when the graph
     was built; `current` maps a repo-relative path to its digest in the change
-    set being checked. With neither, the drift bucket is empty — a missing
+    set being checked, and `fingerprints` to its comment-free digest (see
+    `classify`). With neither, the drift bucket is empty — a missing
     baseline reads as "no baseline", never as "unchanged" (SCHEMA.md §6.3).
     """
     covers_re = compile_patterns(covers or [])
     exempt_re = compile_patterns(exempt or [])
     baselines = baselines or {}
     current = current or {}
+    fingerprints = fingerprints or {}
     unmapped: list[str] = []
     deleted: list[str] = []
     drifted: list[str] = []
@@ -902,7 +1051,7 @@ def analyze(
             unmapped.append(rel)
         else:
             base, now = baselines.get(key), current.get(rel)
-            if base and now and base != now:
+            if base and now and base != now and base != fingerprints.get(rel):
                 drifted.append(rel)
     # A push spanning several commits reports one path under more than one
     # status, so the same file reaches a bucket twice and the count doubles.
@@ -1081,15 +1230,16 @@ def _run() -> int:
                 changed, root, tip.rel, tip.graph.anchored, tip.graph.covers, tip.graph.exempt
             )
             current = digests_for(candidates, [rev]) if candidates else {}
+            fingerprints = fingerprints_for(candidates, [rev]) if candidates else {}
             found = analyze(
                 changed, root, tip.rel, tip.graph.anchored, tip.graph.covers, tip.graph.exempt,
-                tip.graph.baselines, current,
+                tip.graph.baselines, current, fingerprints,
             )
             unmapped.update(dict.fromkeys(found.unmapped))
             deleted.update(dict.fromkeys(found.deleted))
             drifted.update(dict.fromkeys(found.drifted))
             digests = repo_digests(tip.graph, root, [rev])
-            files, on = tip_stale(tip, root, digests)
+            files, on = tip_stale(tip, root, digests, repo_fingerprints(tip.graph, root, [rev]))
             stale.update(dict.fromkeys(files))
             nodes.update(dict.fromkeys(on))
             graph_rel = tip.rel

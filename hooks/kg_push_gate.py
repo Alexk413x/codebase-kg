@@ -332,6 +332,15 @@ def _inner_command(prog: str, rest: list[str]) -> str | None:
     return None
 
 
+_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+
+
+def _expand(token: str, values: dict[str, str]) -> str:
+    """`token` with each `$NAME` or `${NAME}` that `values` sets replaced. Masked text, such as a
+    single-quoted `$`, is not a variable and is left alone. An unset name stays as written."""
+    return _VAR.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), token)
+
+
 def find_pushes(
     command: str, cwd: Path, env: dict[str, str] | None = None, depth: int = 0
 ) -> list[Push]:
@@ -345,15 +354,17 @@ def find_pushes(
     """
     pushes: list[Push] = []
     exported = dict(env or {})
-    scopes: list[tuple[Path, dict[str, str]]] = []
+    shell_vars: dict[str, str] = dict(env or {})
+    scopes: list[tuple[Path, dict[str, str], dict[str, str]]] = []
     for seg in _segments(command):
         if seg == [_OPEN]:
-            scopes.append((cwd, dict(exported)))
+            scopes.append((cwd, dict(exported), dict(shell_vars)))
             continue
         if seg == [_CLOSE]:
             if scopes:
-                cwd, exported = scopes.pop()
+                cwd, exported, shell_vars = scopes.pop()
             continue
+        seg = [_expand(token, shell_vars) for token in seg]
         if depth < _MAX_DEPTH:
             for word in seg:
                 for inner in _word_substitutions(word):
@@ -362,12 +373,18 @@ def find_pushes(
                     except ValueError:
                         continue  # an inner command it cannot read has no push it can name
         seg = [_unmask(token) for token in seg]
+        if seg and all(_ASSIGN.match(token) for token in seg):
+            for token in seg:
+                name, _, value = token.partition("=")
+                shell_vars[name] = value
+            continue
         i, prefix, wrapper, positionals = 0, {}, "", 0
         while i < len(seg):
             token = seg[i]
             if _ASSIGN.match(token):
                 name, _, value = token.partition("=")
                 prefix[name] = value
+                shell_vars[name] = value
             elif _program(token) in _WRAPPERS:
                 wrapper = _program(token)
                 positionals = _WRAPPER_POSITIONALS.get(wrapper, 0)
@@ -391,6 +408,7 @@ def find_pushes(
                 if _ASSIGN.match(token):
                     name, _, value = token.partition("=")
                     exported[name] = value
+                    shell_vars[name] = value
         elif prog == "git":
             push = _git_push(rest, cwd)
             if push is not None:
@@ -422,108 +440,6 @@ def _load_checker():
     import kg_pre_push
 
     return kg_pre_push
-
-
-def _git_out(cwd: Path, *args: str) -> str:
-    """Stdout of `git <args>` run in `cwd`, stripped; empty when git fails."""
-    try:
-        proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False,
-        )
-    except OSError:
-        return ""
-    return proc.stdout.strip() if proc.returncode == 0 else ""
-
-
-def _positionals(args: tuple[str, ...]) -> list[str]:
-    """The non-option words after `git push`, the remote first."""
-    out: list[str] = []
-    i = 0
-    while i < len(args):
-        if args[i] in _PUSH_OPTS_WITH_VALUE:
-            i += 1
-        elif not args[i].startswith("-"):
-            out.append(args[i])
-        i += 1
-    return out
-
-
-def _ref_shas(cwd: Path, pattern: str) -> list[tuple[str, str]]:
-    """(full ref name, object name) for each ref under `pattern`."""
-    out: list[tuple[str, str]] = []
-    for line in _git_out(cwd, "for-each-ref", "--format=%(refname) %(objectname)", pattern).splitlines():
-        name, _, sha = line.partition(" ")
-        if sha:
-            out.append((name, sha))
-    return out
-
-
-def _remote_refs(cwd: Path, remote: str) -> dict[str, str]:
-    """The remote-tracking refs for `remote`, as branch ref name to object name.
-
-    Reads local refs only. A remote that is not a configured name, such as a URL or
-    a transport helper, is not contacted, and returns {}. Then every candidate counts
-    as new, which is the conservative side. Tracking refs can lag the remote, and a
-    lagging ref also counts as new, so the check never clears a push it should block.
-    """
-    if remote.startswith("-") or remote not in _git_out(cwd, "remote").splitlines():
-        return {}
-    prefix = f"refs/remotes/{remote}/"
-    return {
-        f"refs/heads/{name[len(prefix):]}": sha
-        for name, sha in _ref_shas(cwd, prefix)
-        if name.startswith(prefix) and name != f"{prefix}HEAD"
-    }
-
-
-def _full_ref(name: str) -> str:
-    return name if name.startswith("refs/") else f"refs/heads/{name}"
-
-
-def push_revs(push: Push) -> list[str]:
-    """The commits `git push` sends: each candidate ref whose object the remote does not already have.
-
-    This follows git, which lists only the refs it updates in the pre-push hook. The
-    candidates are the refs `--all`, `--branches`, `--tags`, `--mirror` and a matching
-    refspec (`:` or `+:`) name, and each `src[:dst]` refspec. With no refspec git
-    pushes `HEAD`, and so does a refspec that does not resolve, so a name git cannot
-    read is checked rather than skipped. A deletion publishes nothing and is not a
-    candidate.
-    """
-    flags = {a for a in push.args if a.startswith("-")}
-    positional = _positionals(push.args)
-    remote = positional[0] if positional else "origin"
-    specs = positional[1:]
-    candidates: list[tuple[str, str]] = []  # (object name, remote ref it would update)
-    if flags & {"--all", "--branches", "--mirror"} or any(s.lstrip("+") == ":" for s in specs):
-        candidates += [(sha, name) for name, sha in _ref_shas(push.cwd, "refs/heads")]
-    if flags & {"--tags", "--mirror"}:
-        candidates += [(sha, name) for name, sha in _ref_shas(push.cwd, "refs/tags")]
-    unresolved = False
-    for spec in specs:
-        bare = spec.lstrip("+")
-        if bare == ":":
-            continue
-        src, _, dst = bare.partition(":")
-        if not src:
-            continue  # a deletion
-        sha = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", src)
-        if not sha:
-            unresolved = True
-            continue
-        name = dst or src
-        if name == "HEAD":
-            name = _git_out(push.cwd, "symbolic-ref", "--quiet", "HEAD")
-        candidates.append((sha, _full_ref(name)))
-    expands = bool(flags & {"--all", "--branches", "--mirror", "--tags"})
-    if unresolved or (not candidates and not expands and not specs):
-        head = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", "HEAD")
-        ref = _git_out(push.cwd, "symbolic-ref", "--quiet", "HEAD")
-        if head:
-            candidates.append((head, ref or "HEAD"))
-    remote_refs = _remote_refs(push.cwd, remote)
-    return list(dict.fromkeys(sha for sha, name in candidates if sha and remote_refs.get(name) != sha))
 
 
 def stale_files(repo: Path, revs: list[str]) -> tuple[list[str], str] | None:
@@ -595,17 +511,16 @@ def _run(data: dict[str, object]) -> None:
     except ValueError:
         return
     commits = re.search(r"\bcommit\b", command) is not None
-    checked: dict[tuple[Path, tuple[str, ...]], tuple[list[str], str] | None] = {}
+    checked: dict[Path, tuple[list[str], str] | None] = {}
     for push in pushes:
         if push.deletes_only or skip_kg(push.env):
             continue
         repo = _repo_root(push.cwd)
         if repo is None:
             continue
-        revs = tuple(push_revs(push))
-        if (repo, revs) not in checked:
-            checked[(repo, revs)] = stale_files(repo, list(revs))
-        result = checked[(repo, revs)]
+        if repo not in checked:
+            checked[repo] = stale_files(repo, ["HEAD"])
+        result = checked[repo]
         if result is None or not result[0]:
             continue
         stale, graph_rel = result

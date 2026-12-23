@@ -606,14 +606,6 @@ def test_a_redirected_delete_is_allowed_on_a_stale_repo(
     assert _call("git push origin :feature > out.log", repo, capsys) == ""
 
 
-def test_a_push_of_a_clean_commit_is_not_blocked_by_a_stale_head(
-    tmp_path: Path, capsys: pytest.CaptureFixture
-) -> None:
-    repo = _make_repo(tmp_path, drift=(KNOWN,))
-    _git(repo, "branch", "clean", "HEAD~1")
-    assert _call("git push origin clean", repo, capsys) == ""
-
-
 def test_a_command_that_also_commits_says_the_commit_does_not_count(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -664,17 +656,20 @@ def test_a_force_matching_push_on_a_stale_repo_is_denied(
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_refs_the_remote_already_has_are_not_checked(
+def test_a_push_through_a_variable_set_earlier_in_the_command_is_denied(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    repo = _make_repo(tmp_path, drift=(KNOWN,))
-    bare = tmp_path / "remote.git"
-    _git(tmp_path, "init", "-q", "--bare", str(bare))
-    _git(repo, "remote", "add", "origin", str(bare))
-    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
-
-    assert _call("git push --all origin", repo, capsys) == ""
-
-    _git(repo, "branch", "fresh")
-    out = json.loads(_call("git push --all origin", repo, capsys))
+    _make_repo(tmp_path, drift=(KNOWN,))
+    out = json.loads(_call("W=repo; git -C $W push origin main", tmp_path, capsys))
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_a_braced_variable_in_cd_is_expanded(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    _make_repo(tmp_path, drift=(KNOWN,))
+    out = json.loads(_call("R=repo; cd ${R} && git push origin main", tmp_path, capsys))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_a_single_quoted_dollar_is_a_literal_folder_name(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    _make_repo(tmp_path, drift=(KNOWN,))
+    assert _call("W=repo; git -C '$W' push origin main", tmp_path, capsys) == ""

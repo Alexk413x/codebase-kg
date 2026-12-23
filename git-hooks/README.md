@@ -72,8 +72,9 @@ silent, so there is no habit of bypassing it to develop.
 
 Agents that run `git push` through Claude Code meet a `PreToolUse` hook first
 (`hooks/kg_push_gate.py`, see [hooks/README.md](../hooks/README.md#the-push-gate-pretooluse)). It
-denies the push on the same rule and tells the agent to refresh, commit and push again. It does not
-accept `--no-verify`.
+checks the commit `HEAD` against the graph committed with it, and tells the agent to refresh, commit
+and push again. It does not accept `--no-verify`, and it does not follow the refs the command names: a push of
+a clean tag while `HEAD` is stale is denied here and allowed by the git hook.
 
 To clear the block, run `/codebase-kg:refresh` in a Claude Code session, commit the graph and push
 again.

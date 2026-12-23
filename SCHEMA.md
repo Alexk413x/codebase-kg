@@ -248,7 +248,9 @@ Edges stay *within one graph*. Cross-graph links are `counterpart` (§9), not ed
 
 ### 6.3 `source` — what the code looked like when the graph was built
 
-One row per anchored file: `(path, sha)`, a SHA-256 of the file's bytes at build time.
+One row per anchored file: `(path, sha)`, a SHA-256 of the file's content at build time. For a `.py` file
+the digest leaves out comments, so a comment-only edit is not drift; a file whose recorded digest is its
+raw content digest still matches it. Every other file is digested as raw content, with CRLF folded to LF.
 
 This is what makes a green `kg_validate` mean something. Checking that a symbol still exists proves
 the *pointer* resolves; it says nothing about whether the *description* still fits. A refactor that

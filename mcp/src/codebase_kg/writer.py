@@ -17,10 +17,13 @@ than surfacing as a bare SQLite IntegrityError.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import re
 import sqlite3
 import tempfile
 import time
+import tokenize
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
@@ -131,6 +134,100 @@ def content_sha(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
+_CODING_COMMENT = re.compile(r"#.*coding[:=]")
+_TYPE_COMMENT = re.compile(r"#\s*type:")
+
+
+def comment_free_sha(path: str, data: bytes) -> str:
+    """SHA-256 of a Python file with its comments removed, else `content_sha(data)`.
+
+    A comment is not a behaviour, so deleting one must not mark its file stale.
+    A comment-only line goes entirely; a comment after code is cut off the line.
+    Everything else stays byte for byte, docstrings included, because a tool
+    reads its docstring. A shebang, a coding declaration on line 1 or 2, and a
+    `# type:` comment stay too: each one changes how the file runs or checks.
+
+    Anything the rule cannot read the same way on every Python, takes the raw
+    digest instead, which is the stricter answer: a file that is not `.py`, a file
+    the tokenizer rejects, a file with a bare carriage return, and a file with an
+    f-string (3.12 tokenizes those differently from 3.9, so one interpreter's
+    comment-free digest would not match the other's).
+
+    `git-hooks/kg_pre_push.py` carries a copy of this rule, and
+    `tests/test_hook_parity.py` asserts the two agree.
+    """
+    if not path.endswith(".py"):
+        return content_sha(data)
+    folded = data.replace(b"\r\n", b"\n")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(folded).readline)
+        text = folded.decode(encoding)
+        if "\r" in text:
+            return content_sha(data)
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        if _has_hash_in_fstring(tokens):
+            return content_sha(data)
+        comments = [tok for tok in tokens if tok.type == tokenize.COMMENT]
+        # Each entry keeps its own line ending, so dropping the last line, which has
+        # none, leaves the line before it with its newline.
+        entries = [line + "\n" for line in text.split("\n")[:-1]] + [text.split("\n")[-1]]
+        dropped: set[int] = set()
+        for tok in comments:
+            row, col = tok.start
+            keep = (
+                (row == 1 and tok.string.startswith("#!"))
+                or (row <= 2 and _CODING_COMMENT.match(tok.string) is not None)
+                or _TYPE_COMMENT.match(tok.string) is not None
+            )
+            if keep:
+                continue
+            line = entries[row - 1]
+            before = line[:col]
+            if before.strip():
+                entries[row - 1] = before.rstrip() + line[len(line.rstrip("\n")) :]
+            else:
+                dropped.add(row - 1)
+        kept = "".join(e for i, e in enumerate(entries) if i not in dropped)
+        return content_sha(kept.encode(encoding))
+    except (SyntaxError, tokenize.TokenError, UnicodeError, LookupError, ValueError):
+        return content_sha(data)
+
+
+def _has_hash_in_fstring(tokens: list[tokenize.TokenInfo]) -> bool:
+    """Whether a `#` sits inside an f-string, where 3.9 and 3.12+ tokenize differently.
+
+    On 3.9 an f-string is one STRING token, so a `#` in its braces is text. On 3.12+
+    the same `#` is a COMMENT token between FSTRING_START and FSTRING_END, or a
+    `#` in FSTRING_MIDDLE. An f-string without a `#` reads the same on both.
+    """
+    depth = 0
+    for tok in tokens:
+        if tok.type == tokenize.STRING and _F_PREFIX.match(tok.string) and "#" in tok.string:
+            return True
+        if tok.type == _FSTRING_START:
+            depth += 1
+        elif tok.type == _FSTRING_END:
+            depth -= 1
+        elif depth and (tok.type == tokenize.COMMENT or (tok.type == _FSTRING_MIDDLE and "#" in tok.string)):
+            return True
+    return False
+
+
+_F_PREFIX = re.compile(r"[rRbBuU]*[fF]")
+_FSTRING_START = getattr(tokenize, "FSTRING_START", -1)
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
+_FSTRING_END = getattr(tokenize, "FSTRING_END", -1)
+
+
+def file_fingerprint(path: Path, rel: str) -> tuple[str, str] | None:
+    """The raw digest and the comment-free digest of a file, or None if it cannot be read."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return content_sha(data), comment_free_sha(rel, data)
+
+
 def file_sha(path: Path) -> str | None:
     """SHA-256 of a file's content, or None if it cannot be read."""
     try:
@@ -161,19 +258,23 @@ def stamp_hashes(
     that path just has no baseline to compare against.
     """
     digests: dict[str, str] = dict(existing or {})
-    for node in nodes:
-        for anchor in node.anchors:
-            if anchor.path in digests:
-                continue
-            sha = file_sha(base / anchor.path)
-            if sha is None:
-                report.missing_sources.append(anchor.path)
-            else:
-                digests[anchor.path] = sha
+    anchored = {a.path for n in nodes for a in n.anchors}
+    for path in sorted(anchored):
+        found = file_fingerprint(base / path, path)
+        if found is None:
+            if path not in digests:
+                report.missing_sources.append(path)
+            continue
+        raw, fingerprint = found
+        recorded = digests.get(path)
+        # A recorded raw digest that the file still matches is upgraded to the
+        # comment-free one, so a later comment-only edit does not read as drift.
+        # A recorded digest the file does not match is kept: that file is stale.
+        if recorded is None or recorded == raw:
+            digests[path] = fingerprint
     report.missing_sources = sorted(dict.fromkeys(report.missing_sources))
     # Only paths this graph actually anchors — a stale entry for a file no node
     # points at any more would otherwise ride along forever.
-    anchored = {a.path for n in nodes for a in n.anchors}
     kept = {p: s for p, s in digests.items() if p in anchored}
     report.hashed = len(kept)
     return kept
