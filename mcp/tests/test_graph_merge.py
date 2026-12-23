@@ -200,3 +200,69 @@ def test_two_graph_databases_merge_and_build(tmp_path: Path) -> None:
     assert code == 0
     merged_db = tmp_path / "merged.db"
     assert build.main([str(out), "-o", str(merged_db), "--no-hash"]) == 0
+
+
+def test_a_baseline_stays_while_a_merged_node_still_anchors_its_file() -> None:
+    base = _doc(sources={"a.py": "aaa", "r.py": "rrr", "p.py": "ppp"})
+    base["nodes"][0]["anchors"] = ["a.py#add", "r.py#shared"]
+    ours = _doc(sources={"a.py": "aaa", "r.py": "rrr", "p.py": "ppp"})
+    ours["nodes"] = [n for n in ours["nodes"] if n["id"] != "adder"]
+    ours["nodes"][0]["anchors"] = ["p.py#report"]
+    theirs = json.loads(json.dumps(base))
+    theirs["nodes"].append({"id": "shared", "kind": "Python module", "description": "Shares r.py.", "anchors": ["r.py#shared"]})
+
+    merged, conflicts = graph_merge.merge_documents(base, ours, theirs)
+
+    assert conflicts == []
+    assert merged["sources"]["r.py"] == "rrr"
+
+
+def test_a_deleted_node_that_an_added_edge_still_names_stops_and_names_it() -> None:
+    ours = _doc()
+    ours["nodes"] = [n for n in ours["nodes"] if n["id"] != "report"]
+    theirs = _node(_doc(), "adder", edges=["report"])
+
+    _, conflicts = graph_merge.merge_documents(BASE, ours, theirs)
+
+    assert "dangling:adder -> report" in conflicts
+
+
+def test_a_known_issue_on_a_deleted_node_stops_and_names_it() -> None:
+    ours = _doc()
+    ours["nodes"] = [n for n in ours["nodes"] if n["id"] != "report"]
+    theirs = _doc(known_issues=[{"id": "KI-2", "node_id": "report", "symptom": "x"}])
+
+    _, conflicts = graph_merge.merge_documents(BASE, ours, theirs)
+
+    assert "dangling:known_issue KI-2 -> report" in conflicts
+
+
+def test_a_duplicate_node_id_is_refused_not_dropped() -> None:
+    dupes = _doc()
+    dupes["nodes"].append(dict(dupes["nodes"][0]))
+
+    with pytest.raises(ValueError, match="duplicate nodes id"):
+        graph_merge.merge_documents(BASE, dupes, _doc())
+
+
+def test_a_null_requirements_list_is_read_as_empty() -> None:
+    ours = _doc(requirements=None)
+
+    merged, conflicts = graph_merge.merge_documents(BASE, ours, _doc(requirements=None))
+
+    assert conflicts == []
+    assert merged["requirements"] == []
+
+
+def test_the_cli_refuses_a_missing_output_directory(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    files = {}
+    for name, doc in (("base", BASE), ("ours", _doc()), ("theirs", _doc())):
+        files[name] = tmp_path / f"{name}.json"
+        files[name].write_text(json.dumps(doc), encoding="utf-8")
+
+    code = graph_merge.main(
+        [str(files["ours"]), str(files["theirs"]), "--base", str(files["base"]), "-o", str(tmp_path / "nope" / "m.json")]
+    )
+
+    assert code == 2
+    assert "cannot write" in capsys.readouterr().err

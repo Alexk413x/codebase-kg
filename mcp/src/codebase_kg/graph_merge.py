@@ -54,8 +54,23 @@ def _pick(base: Any, ours: Any, theirs: Any) -> tuple[Any, bool]:
     return ours, True
 
 
-def _keyed(doc: dict[str, Any], name: str) -> dict[str, Any]:
-    return {item["id"]: item for item in doc.get(name, [])}
+def _items(doc: dict[str, Any], name: str, where: str) -> dict[str, Any]:
+    """The items of one keyed collection, keyed by id. A bad document raises ValueError."""
+    raw = doc.get(name) or []
+    if not isinstance(raw, list) or any(not isinstance(i, dict) or not isinstance(i.get("id"), str) for i in raw):
+        raise ValueError(f"{where}: {name} must be a list of objects that each have an id")
+    ids = [i["id"] for i in raw]
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        raise ValueError(f"{where}: duplicate {name} id(s): {', '.join(dupes)}")
+    return {i["id"]: i for i in raw}
+
+
+def _sources(doc: dict[str, Any], where: str) -> dict[str, str]:
+    raw = doc.get("sources") or {}
+    if not isinstance(raw, dict):
+        raise TypeError(f"{where}: sources must be an object of path to digest")
+    return dict(raw)
 
 
 def merge_documents(
@@ -64,8 +79,9 @@ def merge_documents(
     """The merged document, and the conflicts that stopped it.
 
     A conflict is named by its kind and key: `node:<id>`, `requirement:<id>`,
-    `known_issue:<id>`, `source:<path>`, or `meta:<field>`. When there is any
-    conflict, the document is still returned, but the caller must not write it.
+    `known_issue:<id>`, `source:<path>`, `meta:<field>`, or `dangling:<from> -> <to>`
+    when a merged item names a node the merge removed. When there is any conflict,
+    the document is still returned, but the caller must not write it.
     """
     conflicts: list[str] = []
     merged: dict[str, Any] = {}
@@ -79,7 +95,9 @@ def merge_documents(
             merged[field] = value
 
     for name, label in (("nodes", "node"), ("requirements", "requirement"), ("known_issues", "known_issue")):
-        b, o, t = _keyed(base, name), _keyed(ours, name), _keyed(theirs, name)
+        b = _items(base, name, "base")
+        o = _items(ours, name, "ours")
+        t = _items(theirs, name, "theirs")
         items = []
         for key in sorted(set(b) | set(o) | set(t)):
             value, clash = _pick(b.get(key, _ABSENT), o.get(key, _ABSENT), t.get(key, _ABSENT))
@@ -90,12 +108,31 @@ def merge_documents(
         if items or name in ours or name in theirs or name in base:
             merged[name] = items
 
+    node_ids = {n["id"] for n in merged.get("nodes", [])}
+    for node in merged.get("nodes", []):
+        for target in node.get("edges") or []:
+            if target not in node_ids:
+                conflicts.append(f"dangling:{node['id']} -> {target}")
+    for issue in merged.get("known_issues", []):
+        if issue.get("node_id") not in node_ids:
+            conflicts.append(f"dangling:known_issue {issue['id']} -> {issue.get('node_id')}")
+    for req in merged.get("requirements", []):
+        for link in req.get("links") or []:
+            if link.get("node_id") is not None and link["node_id"] not in node_ids:
+                conflicts.append(f"dangling:requirement {req['id']} -> {link['node_id']}")
+
+    # A baseline stays while a merged node still anchors its file. Only a file
+    # no merged node anchors loses its baseline with the node that did.
+    anchored = {a.split("#", 1)[0] for n in merged.get("nodes", []) for a in n.get("anchors") or []}
+    b_src, o_src, t_src = _sources(base, "base"), _sources(ours, "ours"), _sources(theirs, "theirs")
     sources: dict[str, str] = {}
-    b, o, t = (dict(base.get("sources", {})), dict(ours.get("sources", {})), dict(theirs.get("sources", {})))
-    for path in sorted(set(b) | set(o) | set(t)):
-        value, clash = _pick(b.get(path, _ABSENT), o.get(path, _ABSENT), t.get(path, _ABSENT))
+    for path in sorted(set(b_src) | set(o_src) | set(t_src)):
+        value: Any
+        value, clash = _pick(b_src.get(path, _ABSENT), o_src.get(path, _ABSENT), t_src.get(path, _ABSENT))
         if clash:
             conflicts.append(f"source:{path}")
+        if value is _ABSENT and path in anchored:
+            value = o_src.get(path, t_src.get(path, _ABSENT))
         if value is not _ABSENT:
             sources[path] = value
     if sources or "sources" in ours or "sources" in theirs:
@@ -112,7 +149,10 @@ def _load(path: Path, scratch: Path, label: str) -> dict[str, Any]:
         if export.main([str(path), "-o", str(out)]) != 0:
             raise ValueError(f"cannot export {path}")
         path = out
-    return json.loads(path.read_text(encoding="utf-8"))
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise TypeError(f"{path} is not a graph document")
+    return doc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,11 +173,15 @@ def main(argv: list[str] | None = None) -> int:
             base = _load(Path(args.base), scratch, "base") if args.base else {}
             ours = _load(Path(args.ours), scratch, "ours")
             theirs = _load(Path(args.theirs), scratch, "theirs")
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             sys.stderr.write(f"[codebase-kg] cannot read a graph to merge: {exc}\n")
             return 2
+        try:
+            merged, conflicts = merge_documents(base, ours, theirs)
+        except (ValueError, TypeError) as exc:
+            sys.stderr.write(f"[codebase-kg] cannot merge: {exc}\n")
+            return 2
 
-    merged, conflicts = merge_documents(base, ours, theirs)
     if conflicts:
         sys.stderr.write(
             f"[codebase-kg] merge stopped: {len(conflicts)} item(s) changed on both sides. Nothing was written.\n"
@@ -145,10 +189,14 @@ def main(argv: list[str] | None = None) -> int:
         for item in conflicts:
             sys.stderr.write(f"[codebase-kg]   {item}\n")
         sys.stderr.write(
-            "[codebase-kg] Resolve each one in the JSON of one side, then merge again.\n"
+            "[codebase-kg] To resolve one, make the same text in both exported JSON files, then merge again.\n"
         )
         return 1
-    Path(args.out).write_text(cli.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    try:
+        Path(args.out).write_text(cli.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        sys.stderr.write(f"[codebase-kg] cannot write {args.out}: {exc}\n")
+        return 2
     print(f"[codebase-kg] wrote {args.out}. Build it with: kg_cli.py build {args.out} -o <graph.db>")
     return 0
 
