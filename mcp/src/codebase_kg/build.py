@@ -62,6 +62,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Build a committed code_graph.db from an authored JSON graph.",
     )
     ap.add_argument("source", help="path to the JSON document, or '-' for stdin")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="replace the target even when it is not the graph this document was exported from",
+    )
     ap.add_argument("-o", "--out", help=f"output path (default: {DEFAULT_OUT})")
     ap.add_argument(
         "--allow-dangling",
@@ -102,11 +107,15 @@ def main(argv: list[str] | None = None) -> int:
 
     meta, nodes = decoded.meta, decoded.nodes
     target = Path(args.out) if args.out else DEFAULT_OUT
-    if decoded.exported_from and target.is_file() and export.graph_digest(target) != decoded.exported_from:
+    if (
+        decoded.exported_from and target.is_file() and not args.force
+        and export.graph_digest(target) != decoded.exported_from
+    ):
         sys.stderr.write(
             f"[codebase-kg] refused to build: {target} is not the graph this export was made from.\n"
             "[codebase-kg] It changed after the export, or cannot be read. Nothing was written.\n"
             "[codebase-kg] Export again, apply the change again, and build again.\n"
+            "[codebase-kg] To replace it anyway, as a merge does, add --force.\n"
         )
         return 1
     # Resolved from the *output* location rather than the CWD, so building into

@@ -2,7 +2,7 @@
 
 ## In progress
 
-- 2026-12-22, branch `fix/known-bugs`: PR 1, one push rule on every branch, read from the pushed commit; the known reader and export defects. Check: `mcp` pytest, 4726 passed and 1 failed (`test_sessions` grace period, also failing on `main`).
+- 2026-12-22, branch `fix/known-bugs`: PR 1, one push rule on every branch, read from the pushed commit; the known reader and export defects. Check: `mcp` pytest, 4745 passed, 28 skipped, 1 failed (`test_sessions` grace period, also failing on `main`); pyright 0 errors; ruff clean.
 
 ## Planned
 

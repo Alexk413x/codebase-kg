@@ -46,3 +46,28 @@ def test_a_build_from_an_unchanged_graph_still_writes(tmp_path: Path) -> None:
     assert export.main([str(db), "-o", str(doc)]) == 0
 
     assert build.main([str(doc), "-o", str(db)]) == 0
+
+
+def test_force_replaces_a_graph_written_after_its_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    db = tmp_path / "code_graph.db"
+    doc = tmp_path / "export.json"
+    _graph(db)
+    assert export.main([str(db), "-o", str(doc)]) == 0
+    _server_write(db)
+
+    assert build.main([str(doc), "-o", str(db), "--force"]) == 0
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'codebase'").fetchone() == ("before",)
+
+
+def test_a_corrupt_target_is_refused_until_forced(tmp_path: Path) -> None:
+    db = tmp_path / "code_graph.db"
+    doc = tmp_path / "export.json"
+    _graph(db)
+    assert export.main([str(db), "-o", str(doc)]) == 0
+    db.write_text("junk", encoding="utf-8")
+
+    assert build.main([str(doc), "-o", str(db)]) == 1
+    assert build.main([str(doc), "-o", str(db), "--force"]) == 0

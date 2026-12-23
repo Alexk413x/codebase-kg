@@ -103,13 +103,29 @@ def powershell_to_shell(command: str) -> str:
     return _PS_ESCAPED_QUOTE.sub(lambda m: "\\" + m.group(1), command)
 
 
+_MASK = 0xF0000  # a private-use plane: a masked character is never shell syntax
+_SINGLE_MASK = frozenset("();|&<>$`")
+_DOUBLE_MASK = frozenset("();|&<>")
+_SEP_NOT_REDIRECT = frozenset(";|()")
+
+
+def _mask(c: str) -> str:
+    return chr(_MASK + ord(c))
+
+
+def _unmask(text: str) -> str:
+    return "".join(chr(ord(c) - _MASK) if _MASK <= ord(c) < _MASK + 128 else c for c in text)
+
+
 def _prepare(command: str) -> str:
     """`command` with the shell's own syntax resolved, ready for the lexer.
 
     A `#` starts a comment only at the start of a word, so `fix#12` is kept and
     `# note` is dropped. A backslash-newline joins its lines. An unquoted newline
     or backtick becomes `;`, so each command a backtick substitution runs is its own
-    segment. Quoted text is left alone.
+    segment. Punctuation inside quotes, and an escaped character, is masked: the
+    lexer would otherwise read `'>'` as a redirection, and a masked character is
+    never a separator, a redirection or a substitution start.
     """
     out: list[str] = []
     quote = ""
@@ -118,18 +134,18 @@ def _prepare(command: str) -> str:
         c = command[i]
         nxt = command[i + 1] if i + 1 < n else ""
         if quote == "'":
-            out.append(c)
+            out.append(_mask(c) if c in _SINGLE_MASK else c)
             if c == "'":
                 quote = ""
         elif c == "\\" and nxt in ("\n", "\r"):
             i += 3 if command[i + 1 : i + 3] == "\r\n" else 2
             continue
         elif c == "\\":
-            out.append(c + nxt)
+            out.append(c + (_mask(nxt) if nxt in _SINGLE_MASK else nxt))
             i += 2
             continue
         elif quote == '"':
-            out.append(c)
+            out.append(_mask(c) if c in _DOUBLE_MASK else c)
             if c == '"':
                 quote = ""
         elif c in "'\"":
@@ -153,7 +169,8 @@ def _segments(command: str) -> list[list[str]]:
     A `(` opens a subshell and a `)` closes it. Both come back as marker
     segments, so the caller can end a `cd` or an `export` at the bracket. A
     redirection's target is a file, not an argument, and is dropped with its
-    operator, and so is the file-descriptor number written just before it.
+    operator, and so is a file-descriptor number written just before it (`2>`).
+    Words are returned masked (see `_prepare`); the caller unmasks them.
     Heredoc bodies are data and are dropped first. Raises `ValueError` on
     unbalanced quotes; the caller treats that as no push.
     """
@@ -169,9 +186,9 @@ def _segments(command: str) -> list[list[str]]:
             continue
         chars = set(token)
         if chars and chars <= _SEPARATOR_CHARS | _REDIRECT_CHARS and chars & _REDIRECT_CHARS:
-            if segments[-1] and segments[-1][-1].isdigit():
+            if segments[-1] and segments[-1][-1] in ("1", "2"):
                 segments[-1].pop()
-            if chars & _SEPARATOR_CHARS:
+            if chars & _SEP_NOT_REDIRECT:
                 segments.append([])
             skip_target = True
             continue
@@ -179,67 +196,51 @@ def _segments(command: str) -> list[list[str]]:
             for ch in token:
                 if ch == "(":
                     segments.append([_OPEN])
-                    segments.append([])
                 elif ch == ")":
                     segments.append([_CLOSE])
-                    segments.append([])
-                else:
-                    segments.append([])
+                segments.append([])
         else:
             segments[-1].append(token)
     return [s for s in segments if s]
 
 
-def _quoted_substitutions(command: str) -> list[str]:
-    """The text of each `$( )` and backtick substitution inside double quotes.
-
-    The lexer keeps a double-quoted word whole, so a push in one is invisible to
-    `_segments`. Never raises: a broken quote simply ends the scan.
-    """
-    found: list[str] = []
-    quote, i, n = "", 0, len(command)
-    while i < n:
-        c = command[i]
-        if quote == "'":
-            if c == "'":
-                quote = ""
-        elif c == "\\":
-            i += 2
-            continue
-        elif quote == "":
-            if c in "'\"":
-                quote = c
-        elif c == '"':
-            quote = ""
-        elif c == "$" and command.startswith("$(", i):
-            end = _close_paren(command, i + 1)
-            if end is None:
-                break
-            found.append(command[i + 2 : end])
-            i = end + 1
-            continue
-        elif c == "`":
-            end = command.find("`", i + 1)
-            if end < 0:
-                break
-            found.append(command[i + 1 : end])
-            i = end + 1
-            continue
-        i += 1
-    return found
-
-
-def _close_paren(command: str, start: int) -> int | None:
-    """The index of the `)` that closes the `(` at `start`, or None."""
+def _close_masked(word: str, start: int) -> int | None:
+    """The index of the masked `)` that closes the masked `(` at `start`, or None."""
     depth = 0
-    for i in range(start, len(command)):
-        if command[i] == "(":
+    for i in range(start, len(word)):
+        if word[i] == _mask("("):
             depth += 1
-        elif command[i] == ")":
+        elif word[i] == _mask(")"):
             depth -= 1
             if depth == 0:
                 return i
     return None
+
+
+def _word_substitutions(word: str) -> list[str]:
+    """The text of each `$( )` and backtick substitution in one masked word, unmasked.
+
+    A `$(` in single quotes is masked, so it is not a substitution. One in double
+    quotes is, and the lexer keeps the whole word. An unclosed one is ignored.
+    """
+    found: list[str] = []
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "$" and word[i + 1 : i + 2] == _mask("("):
+            end = _close_masked(word, i + 1)
+            if end is None:
+                break
+            found.append(_unmask(word[i + 2 : end]))
+            i = end + 1
+        elif word[i] == "`":
+            end = word.find("`", i + 1)
+            if end < 0:
+                break
+            found.append(_unmask(word[i + 1 : end]))
+            i = end + 1
+        else:
+            i += 1
+    return found
 
 
 def _deletes_only(args: list[str]) -> bool:
@@ -259,7 +260,7 @@ def _deletes_only(args: list[str]) -> bool:
             positional.append(args[i])
         i += 1
     refspecs = positional[1:]
-    return bool(refspecs) and all(spec.startswith(":") for spec in refspecs)
+    return bool(refspecs) and all(spec.startswith(":") and spec != ":" for spec in refspecs)
 
 
 def _pushes_nothing(args: list[str]) -> bool:
@@ -338,8 +339,9 @@ def find_pushes(
 
     Follows `cd <dir>`, `export NAME=value`, leading `NAME=value` assignments,
     `env`/`command`/`sudo`/`timeout`-style wrappers, control keywords such as `if` and
-    `then`, backtick substitutions, and `bash -c '<command>'` (also `-lc`), `eval`,
-    `cmd /c` and `pwsh -c`.
+    `then`, `( )` subshells, backtick and `$( )` substitutions (also inside double
+    quotes), `bash -c '<command>'` (also `-lc`), `eval`, `cmd /c` and `pwsh -c`.
+    A substitution runs in the folder and environment of the segment that holds it.
     """
     pushes: list[Push] = []
     exported = dict(env or {})
@@ -352,6 +354,14 @@ def find_pushes(
             if scopes:
                 cwd, exported = scopes.pop()
             continue
+        if depth < _MAX_DEPTH:
+            for word in seg:
+                for inner in _word_substitutions(word):
+                    try:
+                        pushes += find_pushes(inner, cwd, {**exported}, depth + 1)
+                    except ValueError:
+                        continue  # an inner command it cannot read has no push it can name
+        seg = [_unmask(token) for token in seg]
         i, prefix, wrapper, positionals = 0, {}, "", 0
         while i < len(seg):
             token = seg[i]
@@ -389,9 +399,6 @@ def find_pushes(
             inner = _inner_command(prog, rest)
             if inner is not None:
                 pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1)
-    if depth < _MAX_DEPTH:
-        for inner in _quoted_substitutions(strip_heredocs(command)):
-            pushes += find_pushes(inner, cwd, exported, depth + 1)
     return pushes
 
 
@@ -442,34 +449,86 @@ def _positionals(args: tuple[str, ...]) -> list[str]:
     return out
 
 
-def push_revs(push: Push) -> list[str]:
-    """The commits `git push` publishes, each as git resolves the name in its folder.
+def _ref_shas(cwd: Path, pattern: str) -> list[tuple[str, str]]:
+    """(full ref name, object name) for each ref under `pattern`."""
+    out: list[tuple[str, str]] = []
+    for line in _git_out(cwd, "for-each-ref", "--format=%(refname) %(objectname)", pattern).splitlines():
+        name, _, sha = line.partition(" ")
+        if sha:
+            out.append((name, sha))
+    return out
 
-    `--all`, `--branches` and `--mirror` name every branch. `--tags` and `--mirror`
-    name every tag's commit. A refspec `src:dst` or `+src` names `src`. A deleted
-    ref names nothing. With no refspec git pushes `HEAD`, and so does a refspec
-    that does not resolve, so a name git cannot read is checked rather than skipped.
+
+def _remote_refs(cwd: Path, remote: str) -> dict[str, str]:
+    """The refs `remote` has, name to object name, as `git ls-remote` reports them.
+
+    Empty when the remote cannot be read. Then every local ref counts as new, which
+    is the check's conservative side.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", remote], cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False, timeout=60,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    refs: dict[str, str] = {}
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            sha, _, name = line.partition("\t")
+            if name and not name.endswith("^{}"):
+                refs[name] = sha
+    return refs
+
+
+def _full_ref(name: str) -> str:
+    return name if name.startswith("refs/") else f"refs/heads/{name}"
+
+
+def push_revs(push: Push) -> list[str]:
+    """The commits `git push` sends: each candidate ref whose object the remote does not already have.
+
+    This follows git, which lists only the refs it updates in the pre-push hook. The
+    candidates are the refs `--all`, `--branches`, `--tags`, `--mirror` and a matching
+    refspec (`:` or `+:`) name, and each `src[:dst]` refspec. With no refspec git
+    pushes `HEAD`, and so does a refspec that does not resolve, so a name git cannot
+    read is checked rather than skipped. A deletion publishes nothing and is not a
+    candidate.
     """
     flags = {a for a in push.args if a.startswith("-")}
-    revs: list[str] = []
-    if flags & {"--all", "--branches", "--mirror"}:
-        revs += _git_out(push.cwd, "for-each-ref", "--format=%(objectname)", "refs/heads").split()
+    positional = _positionals(push.args)
+    remote = positional[0] if positional else "origin"
+    specs = positional[1:]
+    candidates: list[tuple[str, str]] = []  # (object name, remote ref it would update)
+    if flags & {"--all", "--branches", "--mirror"} or any(s.lstrip("+") == ":" for s in specs):
+        candidates += [(sha, name) for name, sha in _ref_shas(push.cwd, "refs/heads")]
     if flags & {"--tags", "--mirror"}:
-        for line in _git_out(push.cwd, "for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags").splitlines():
-            parts = line.split()
-            if parts:
-                revs.append(parts[-1] if len(parts) > 1 else parts[0])
-    specs = _positionals(push.args)[1:]
+        candidates += [(sha, name) for name, sha in _ref_shas(push.cwd, "refs/tags")]
+    unresolved = False
     for spec in specs:
-        src = spec.lstrip("+").split(":", 1)[0]
-        if not src:
+        bare = spec.lstrip("+")
+        if bare == ":":
             continue
-        sha = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", f"{src}^{{commit}}")
-        if sha:
-            revs.append(sha)
-    if not revs and not any(s.lstrip("+").split(":", 1)[0] == "" for s in specs):
-        revs.append(_git_out(push.cwd, "rev-parse", "HEAD"))
-    return list(dict.fromkeys(r for r in revs if r))
+        src, _, dst = bare.partition(":")
+        if not src:
+            continue  # a deletion
+        sha = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", src)
+        if not sha:
+            unresolved = True
+            continue
+        name = dst or src
+        if name == "HEAD":
+            name = _git_out(push.cwd, "symbolic-ref", "--quiet", "HEAD")
+        candidates.append((sha, _full_ref(name)))
+    expands = bool(flags & {"--all", "--branches", "--mirror", "--tags"})
+    if unresolved or (not candidates and not expands and not specs):
+        head = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", "HEAD")
+        ref = _git_out(push.cwd, "symbolic-ref", "--quiet", "HEAD")
+        if head:
+            candidates.append((head, ref or "HEAD"))
+    remote_refs = _remote_refs(push.cwd, remote)
+    return list(dict.fromkeys(sha for sha, name in candidates if sha and remote_refs.get(name) != sha))
 
 
 def stale_files(repo: Path, revs: list[str]) -> tuple[list[str], str] | None:

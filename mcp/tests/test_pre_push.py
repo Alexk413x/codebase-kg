@@ -1004,28 +1004,30 @@ def _fake_git(repo: Path, diff_output: str):
 
 # --- known-bug regressions: one rule for both gates ---------------------------
 PUSH_FORMS = [
-    ("git push", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
-    ("git push origin main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
-    ("git push origin +main:main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
-    ("git push origin feature", [("refs/heads/feature", "TIP", "refs/heads/feature", ZEROS)]),
-    ("git push origin HEAD:refs/heads/release", [("refs/heads/main", "TIP", "refs/heads/release", ZEROS)]),
+    ("git push", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")], True),
+    ("git push origin main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")], True),
+    ("git push origin +main:main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")], True),
+    ("git push origin feature", [("refs/heads/feature", "TIP", "refs/heads/feature", ZEROS)], True),
+    ("git push origin HEAD:refs/heads/release", [("refs/heads/main", "TIP", "refs/heads/release", ZEROS)], True),
     (
         "git push --all origin",
         [("refs/heads/feature", "TIP", "refs/heads/feature", ZEROS), ("refs/heads/main", "TIP", "refs/heads/main", "BASE")],
+        True,
     ),
+    ("git push origin :old", [("(delete)", ZEROS, "refs/heads/old", "TIP")], False),
 ]
 
 
-@pytest.mark.parametrize(("command", "refs"), PUSH_FORMS)
+@pytest.mark.parametrize(("command", "refs", "expected"), PUSH_FORMS)
 def test_both_gates_give_one_answer_for_a_stale_push(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
-    command: str, refs: list[tuple[str, str, str, str]],
+    command: str, refs: list[tuple[str, str, str, str]], expected: bool,
 ) -> None:
     base = _commit_graph(repo, ORIGINAL)
     tip = _commit_source(repo, EDITED)
     _run_git("branch", "feature", tip)
     stdin = {"TIP": tip, "BASE": base}
-    lines = "".join(f"{lr} {stdin[lo]} {rr} {stdin.get(rs, rs)}\n" for lr, lo, rr, rs in refs)
+    lines = "".join(f"{lr} {stdin.get(lo, lo)} {rr} {stdin.get(rs, rs)}\n" for lr, lo, rr, rs in refs)
     monkeypatch.setattr(g.sys, "stdin", _Stdin(lines))
     hook_blocks = g.main() == 1
     capsys.readouterr()
@@ -1033,10 +1035,10 @@ def test_both_gates_give_one_answer_for_a_stale_push(
     gate_out = push_gate.call({"tool_name": "Bash", "command": command, "cwd": str(repo)})
     gate_denies = '"permissionDecision": "deny"' in gate_out["content"][0]["text"]
 
-    assert hook_blocks == gate_denies, command
+    assert hook_blocks is gate_denies is expected, command
 
 
-@pytest.mark.parametrize("ack", ["\u00b2", "\u0662"])
+@pytest.mark.parametrize("ack", ["\u00b2", "\u0661"])
 def test_a_non_ascii_digit_ack_does_not_open_the_git_hook(
     repo: Path, monkeypatch: pytest.MonkeyPatch, ack: str
 ) -> None:

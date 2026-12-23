@@ -620,3 +620,61 @@ def test_a_command_that_also_commits_says_the_commit_does_not_count(
     repo = _make_repo(tmp_path, drift=(KNOWN,))
     out = json.loads(_call("git commit -q --allow-empty -m refresh && git push origin main", repo, capsys))
     assert "does not count" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+# --- review regressions: quoting, substitutions, redirects, matching pushes --
+def test_quoted_punctuation_is_a_word_not_an_operator(tmp_path: Path) -> None:
+    assert len(gate.find_pushes('echo ">" && git push origin main', tmp_path)) == 1
+    assert len(gate.find_pushes("echo x | tr -d '>' && git push origin main", tmp_path)) == 1
+
+
+def test_a_quoted_bracket_does_not_end_a_subshell(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes("(cd sub && echo ')' && git push origin main)", tmp_path)
+    assert push.cwd == tmp_path / "sub"
+    (push,) = gate.find_pushes("(cd sub && echo ')'); git push origin main", tmp_path)
+    assert push.cwd == tmp_path
+
+
+def test_a_substitution_with_a_quoted_bracket_keeps_the_outer_push(tmp_path: Path) -> None:
+    assert len(gate.find_pushes("MSG=\"$(sed 's/)//' f)\" && git push origin main", tmp_path)) == 1
+
+
+def test_a_push_in_a_substitution_runs_in_the_folder_of_its_segment(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes('(cd sub && out="$(git push origin main)")', tmp_path)
+    assert push.cwd == tmp_path / "sub"
+    (push,) = gate.find_pushes('out="$(git push origin main)"; cd elsewhere', tmp_path)
+    assert push.cwd == tmp_path
+
+
+def test_a_fd_redirect_does_not_swallow_the_refspec(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes("git push origin 2>&1 feature", tmp_path)
+    assert push.args == ("origin", "feature")
+
+
+def test_a_bare_colon_is_a_matching_push_not_a_delete(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes("git push origin +:", tmp_path)
+    assert push.deletes_only is False
+
+
+def test_a_force_matching_push_on_a_stale_repo_is_denied(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    out = json.loads(_call("git push origin +:", repo, capsys))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_refs_the_remote_already_has_are_not_checked(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    assert _call("git push --all origin", repo, capsys) == ""
+
+    _git(repo, "branch", "fresh")
+    out = json.loads(_call("git push --all origin", repo, capsys))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"

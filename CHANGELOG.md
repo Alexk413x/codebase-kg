@@ -24,7 +24,12 @@ All notable changes to the `codebase-kg` plugin.
 - A `<<` shift inside `$(( ))` no longer hides the commands after it.
 - A redirected delete, such as `git push origin :branch > log`, counts as a delete.
 - A build from an export refuses when the graph file changed after the export was read, instead of
-  overwriting that change.
+  overwriting that change. `build --force` replaces the target anyway, for a merged document or a
+  target that cannot be read.
+- Quoted `>`, `<`, `(` and `)` are words, not shell syntax. An unreadable `$( )` no longer drops the
+  push it sits beside.
+- `git push origin 2>&1 feature` checks `feature`. A bare `+:` is a matching push, not a delete.
+- `git push --tags` and `--all` skip refs whose commit the remote already has.
 
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 
