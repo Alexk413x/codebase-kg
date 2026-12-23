@@ -11,6 +11,7 @@ against the common ancestor, `BASE`, and takes the side that changed:
 - A change that both sides made the same way is taken once.
 - An item that both sides changed differently is a conflict. The merge stops,
   writes nothing, and names the item.
+- A merged document that `build` refuses stops the merge the same way.
 
 Baselines (`sources`) merge by the same rule and are never re-hashed here. A
 baseline is a claim that someone read the file, so only the person who reads it
@@ -24,12 +25,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import cli
+from . import cli, codec, writer
 
 #: Collections keyed by `id`; each item is compared whole.
 KEYED = ("nodes", "requirements", "known_issues")
@@ -114,12 +116,12 @@ def merge_documents(
             if target not in node_ids:
                 conflicts.append(f"dangling:{node['id']} -> {target}")
     for issue in merged.get("known_issues", []):
-        if issue.get("node_id") not in node_ids:
-            conflicts.append(f"dangling:known_issue {issue['id']} -> {issue.get('node_id')}")
+        if issue.get("node") not in node_ids:
+            conflicts.append(f"dangling:known_issue {issue['id']} -> {issue.get('node')}")
     for req in merged.get("requirements", []):
         for link in req.get("links") or []:
-            if link.get("node_id") is not None and link["node_id"] not in node_ids:
-                conflicts.append(f"dangling:requirement {req['id']} -> {link['node_id']}")
+            if link.get("node") is not None and link["node"] not in node_ids:
+                conflicts.append(f"dangling:requirement {req['id']} -> {link['node']}")
 
     # A baseline stays while a merged node still anchors its file. Only a file
     # no merged node anchors loses its baseline with the node that did.
@@ -155,6 +157,23 @@ def _load(path: Path, scratch: Path, label: str) -> dict[str, Any]:
     return doc
 
 
+def _build_refusal(merged: dict[str, Any], scratch: Path) -> str | None:
+    """Why `build` would refuse `merged`, or None."""
+    try:
+        doc = codec.decode(merged)
+        writer.build(
+            scratch / "merged.db",
+            doc.meta,
+            doc.nodes,
+            sources=doc.sources,
+            requirements=doc.requirements,
+            known_issues=doc.known_issues,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return str(exc)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     cli.use_utf8()
     ap = argparse.ArgumentParser(
@@ -181,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, TypeError) as exc:
             sys.stderr.write(f"[codebase-kg] cannot merge: {exc}\n")
             return 2
+        refusal = None if conflicts else _build_refusal(merged, scratch)
 
     if conflicts:
         sys.stderr.write(
@@ -190,6 +210,12 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"[codebase-kg]   {item}\n")
         sys.stderr.write(
             "[codebase-kg] To resolve one, make the same text in both exported JSON files, then merge again.\n"
+        )
+        return 1
+    if refusal:
+        sys.stderr.write(
+            f"[codebase-kg] merge stopped: the merged graph does not build: {refusal}\n"
+            "[codebase-kg] Nothing was written. Fix that row in the exported JSON files, then merge again.\n"
         )
         return 1
     try:

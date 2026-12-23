@@ -6,7 +6,8 @@ All notable changes to the `codebase-kg` plugin.
 
 ### Added
 
-- `kg_cli.py merge` merges two versions of a graph node by node. Changes to different nodes merge; a node both sides changed differently stops the merge and is named.
+- `kg_cli.py merge` merges two versions of a graph node by node. Changes to different nodes merge; a node both sides changed differently stops the merge and is named. A merged graph
+  that `build` refuses stops the merge too, and nothing is written.
 
 ### Changed
 
@@ -16,7 +17,10 @@ All notable changes to the `codebase-kg` plugin.
   comment-free digest, so an existing graph needs one build before its comment edits are exempt.
   A git hook copy from before this change reads a comment-free baseline as drift. Run
   `/codebase-kg:setup` in each repo to update the copy before the next build there.
-  Files with an f-string, and files with a bare carriage return, keep the raw digest.
+  A file keeps the raw digest when Python versions can disagree about its comments: an f-string or
+  t-string that holds a `#`, reuses its own quote, has a backslash in a field, or is single-quoted
+  with a line break in a field; a t-string with a backslash anywhere; a comment-only line after a line that ends in a backslash; a
+  bare carriage return; or a file the tokenizer rejects.
 - The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It reads
   the refs git lists on stdin, and each commit's graph from that commit. When the commit holds no
   readable database (an untracked graph, a Git LFS pointer, a submodule, a path in another case), it
