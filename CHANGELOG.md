@@ -4,6 +4,10 @@ All notable changes to the `codebase-kg` plugin.
 
 ## Unreleased
 
+### Added
+
+- `kg_cli.py merge` merges two versions of a graph node by node. Changes to different nodes merge; a node both sides changed differently stops the merge and is named.
+
 ### Changed
 
 - A comment-only edit to a Python file no longer marks it stale. Baselines for `.py` files

@@ -328,18 +328,25 @@ nor `py`. Only one `[mcp_servers.codebase-kg]` table can be in the file.
 ## What this does not solve
 
 Merge conflicts on the graph. Two branches that both refresh it still conflict with no textual
-merge. The resolution:
+merge. The merge command combines the two versions node by node:
 
 ```sh
-# During the conflict, git keeps both sides staged: :2 is ours, :3 is theirs.
+# During the conflict, git keeps the three versions staged: :1 is the base, :2 ours, :3 theirs.
+git show :1:knowledge/code_graph.db > base.db   # leave out --base when the base is missing
 git show :2:knowledge/code_graph.db > ours.db
 git show :3:knowledge/code_graph.db > theirs.db
-uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" export ours.db   -o ours.json
-uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" export theirs.db -o theirs.json
-# merge the JSON by hand, then rebuild and stage:
+uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" merge ours.db theirs.db --base base.db -o merged.json
+# exit 0: rebuild and stage
 uv run --no-project --quiet "${CLAUDE_PLUGIN_ROOT}/mcp/launch/kg_cli.py" build merged.json -o knowledge/code_graph.db
 git add knowledge/code_graph.db
 ```
+
+Changes to different nodes merge. A node both sides changed differently stops the merge, writes
+nothing, and names the node (`node:<id>`, also `requirement:`, `known_issue:` and `source:` items).
+To resolve one, read both versions of that node, then make the same text in both exported files
+(`export ours.db -o ours.json`, `export theirs.db -o theirs.json`), then run `merge` on the two JSON files. The baselines
+(`source:`) are merged the same way and are never re-hashed by the merge; re-read the file before a
+baseline is moved.
 
 That works because the build is deterministic — the same JSON always produces the same bytes — so a
 rebuild after merging is reproducible rather than a third distinct artifact.

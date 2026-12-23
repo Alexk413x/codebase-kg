@@ -2,6 +2,8 @@
 
 ## In progress
 
+- 2026-12-23, branch `fix/graph-merge`: PR 3, `kg_cli.py merge` merges two graph versions by node and stops on a node both sides changed. Check: `test_graph_merge.py` passes, including the two-node merge and the one-node stop; `mcp` pytest green.
+
 
 ## Planned
 
