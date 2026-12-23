@@ -1049,19 +1049,19 @@ def test_a_non_ascii_digit_ack_does_not_open_the_git_hook(
     assert _push(monkeypatch, tip, first) == 1
 
 
-def test_a_git_push_that_publishes_nothing_is_not_checked_when_head_is_stale(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+@pytest.mark.parametrize(("branch", "code"), [("main", 1), ("feature", 0)])
+def test_without_refs_the_checked_out_branch_decides(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, branch: str, code: int
 ) -> None:
     first = _commit_graph(repo, ORIGINAL)
     _commit_source(repo, EDITED)
     _run_git("update-ref", "refs/remotes/origin/main", first)
-    monkeypatch.setattr(
-        g.sys, "argv", ["kg_pre_push.py", "--stdin-first", "origin", "https://example.invalid/r.git"]
-    )
+    _run_git("checkout", "-q", "-B", branch)
+    monkeypatch.setattr(g.sys, "argv", ["kg_pre_push.py", "origin", "https://example.invalid/r.git"])
     monkeypatch.setattr(g.sys, "stdin", _Stdin(""))
 
-    assert g.main() == 0
-    assert "PUSH BLOCKED" not in capsys.readouterr().err
+    assert g.main() == code
+    assert ("Warning only" in capsys.readouterr().err) is (code == 0)
 
 
 def test_a_refreshed_graph_that_is_not_committed_does_not_clear_the_push(

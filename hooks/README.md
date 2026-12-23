@@ -258,7 +258,8 @@ files with the total count.
   PowerShell commands that match `PowerShell(git *)`. For PowerShell the hook reads `$env:NAME = value`
   as an env prefix, `Set-Location` and its aliases as `cd`, and a trailing backtick as a line join.
 - **Uses the pre-push hook's comparison.** The hook loads `git-hooks/kg_pre_push.py` by path and
-  compares every anchored file against `HEAD`, so both agree on what is stale.
+  compares every anchored file against `HEAD`, so both agree on what is stale. The graph comes from
+  `HEAD`, or from disk when `HEAD` holds no readable copy.
 - **A skip is the user's decision (Claude Code).** `hooks.json` asks the server
   (`kg_hook_push_gate`, `mcp/src/codebase_kg/push_gate.py`), which reads the command with this script's
   parser. A push whose own prefix carries `SKIP_KG=1`, or `KG_STALE_ACK=<n>` naming the stale count

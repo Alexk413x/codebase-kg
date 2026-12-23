@@ -57,8 +57,7 @@ Run `git config core.hooksPath`:
 ### 4. Vendor the checkers and the installer
 Steps 4 to 6 replace only codebase-kg's own files: `kg_pre_push.py`, `kg_pre_commit.py` and
 `install.sh`. They never replace a `pre-commit` or `pre-push` wrapper that already exists, because
-a wrapper can run the repo's own checks too. The one exception is in step 6: a `pre-push` that is
-codebase-kg's own wrapper with nothing added.
+a wrapper can run the repo's own checks too.
 
 Copy **`${CLAUDE_PLUGIN_ROOT}/git-hooks/kg_pre_push.py` and
 `${CLAUDE_PLUGIN_ROOT}/git-hooks/kg_pre_commit.py`** into the hooks dir. They are **stdlib-only**
@@ -123,20 +122,8 @@ override for anyone who has the package locally.
 ### 6. Wire the `pre-push`
 - **No existing `pre-push`** → copy `${CLAUDE_PLUGIN_ROOT}/git-hooks/pre-push` into the hooks dir;
   `chmod +x` it.
-- **Existing `pre-push` that is codebase-kg's own wrapper with nothing added** (it starts with
-  `# codebase-kg pre-push staleness check` and runs no command of the repo's own) → replace it with
-  `${CLAUDE_PLUGIN_ROOT}/git-hooks/pre-push`; `chmod +x` it.
-- **Existing `pre-push` that already calls `kg_pre_push.py`** and also runs the repo's own commands →
-  change only the call. If it ends in `|| true`, remove `|| true`, so the call can block the push. If
-  it does not pass `"$@"`, add it with this command, which leaves a line that already passes it
-  unchanged:
-  ```sh
-  f="<hooks dir>/pre-push"
-  sed -E '/^[[:space:]]*#/!s/((\$PY"?|python3?|py -3) .*kg_pre_push\.py"?)( "\$@")?( *($|[|;&)]|[0-9]*>))/\1 "$@"\4/' "$f" > "$f.new" &&
-    cat "$f.new" > "$f" && rm "$f.new"
-  ```
-  Do not add `--stdin-first` to it. That flag states that nothing read stdin before the call. If the
-  call passes `--stdin-first` and the hook runs the repo's own commands above it, remove the flag.
+- **Existing `pre-push` that already calls `kg_pre_push.py`** → leave it as it is, unless the call
+  ends in `|| true`. Then remove `|| true`, so the call can block the push.
 - **Existing `pre-push`** → **do not overwrite it.** Add this block near the top (**before
   anything that reads stdin** — git feeds the pushed refs there and the checker consumes them). If
   it already contains an older blocking KG-freshness check, replace that block with this call:
@@ -149,8 +136,6 @@ override for anyone who has the package locally.
     $PY "$(dirname "$0")/kg_pre_push.py" "$@" || exit $?
   fi
   ```
-  Do not add `--stdin-first` to this call. Without it, the check checks `HEAD` when no refs reach it,
-  so a line that reads stdin first cannot let a stale push through.
   The `py` launcher comes first because `python3` on Windows can be a Microsoft Store stub that
   exists on `PATH` and fails when it runs. Each candidate must run before the block selects it.
   **Do not append `|| true` here.** The checker returns non-zero for exactly one thing — a stale

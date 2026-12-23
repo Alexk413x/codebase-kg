@@ -358,8 +358,9 @@ def stale_files(repo: Path) -> tuple[list[str], str] | None:
     """Repo-relative stale mapped files and the graph path, or None.
 
     The rule is the pre-push hook's (`stale_for_tips`) on the committed `HEAD`, so a
-    refreshed graph that is not committed does not clear the block. None means
-    nothing to gate: no graph, or an unreadable one.
+    refreshed graph that is not committed does not clear the block. When `HEAD` holds
+    no readable graph, the one on disk is used. None means nothing to gate: no graph,
+    or an unreadable one.
     """
     checker = _load_checker()
     checker.GIT_CWD = str(repo)

@@ -58,18 +58,29 @@ itself got 113 stale files where the truth was 47.
 ## The one thing that blocks
 
 The gate applies to a push on every branch. The hook reads the refs that git lists on stdin, and
-checks each pushed commit against the graph committed in that same commit.
+checks each pushed commit against the graph committed in that same commit. When that commit holds no
+readable database (an untracked graph, a Git LFS pointer, a submodule, a path in another case), the
+hook uses the graph on disk. It checks the tip of each listed ref, so a tag or a new branch on an old
+commit with a stale graph is blocked, even when the remote already has that commit.
 
 `pre-push` exits non-zero when any **mapped file is stale**: its contents no longer match the digest
 recorded when the graph was built. The gate covers every stale file, including the files this push
 touches. Nothing else blocks — not the change-set findings, not an error inside the check itself,
-and never `pre-commit`. A push that only deletes refs publishes no commits, so it passes. So does
-a push with nothing to publish, through the shipped `pre-push` wrapper.
+and never `pre-commit`. A push that only deletes refs publishes no commits, so it passes.
 
 A commit is provisional; a push is publication. The remote records the code, and a graph that lags
 the code at that point stays wrong for everyone who reads it. To push, refresh the graph first, or
 acknowledge the drift explicitly. In a repo that is kept current no file is stale and this hook is
 silent, so there is no habit of bypassing it to develop.
+
+## Without refs on stdin
+
+git lists no refs for a push with nothing to publish. A manual run has none, and neither does a hook
+that read stdin before the check. In that case the check compares `HEAD` against the graph on disk.
+It blocks only when the checked-out branch is `main` or `master`, or `HEAD` is detached. On any other
+branch it warns and exits 0.
+
+## The agent gate and the ways past
 
 Agents that run `git push` through Claude Code meet a `PreToolUse` hook first
 (`hooks/kg_push_gate.py`, see [hooks/README.md](../hooks/README.md#the-push-gate-pretooluse)). It
@@ -206,7 +217,7 @@ above.
 
 **Repo that already has a `pre-push`:** don't overwrite it. Copy `kg_pre_push.py` in and add these
 lines near the top — **before anything that reads stdin**, since git feeds the pushed refs there and
-this check consumes them. `"$@"` hands the check git's own arguments:
+this check consumes them:
 
 ```sh
 PY=
@@ -217,12 +228,6 @@ if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
   $PY "$(dirname "$0")/kg_pre_push.py" "$@" || exit $?
 fi
 ```
-
-Don't add `--stdin-first` to this call. The shipped wrapper passes it to say that nothing read stdin
-before the check, so empty stdin means there is nothing to publish. In a hook of your own, a line
-that reads stdin first leaves the same empty stdin. Without the flag, the check then checks `HEAD`
-and still blocks a stale push. The cost: in your own hook, a push with nothing to publish is blocked
-while `HEAD` is stale.
 
 Don't append `|| true`. The checker returns non-zero only for unacknowledged stale files — it catches
 its own errors and returns 0 — so swallowing the status leaves you with the reporting and none of the

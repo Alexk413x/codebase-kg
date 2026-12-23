@@ -88,7 +88,7 @@ def stale_files(repo: Path) -> tuple[list[str], str] | None:
     """Repo-relative stale mapped files for the committed `HEAD`, and the graph path, or None.
 
     The rule is the pre-push hook's (`stale_for_tips`), so both gates answer alike. None means
-    nothing to gate: no graph, or an unreadable one.
+    nothing to gate: no graph in `HEAD` or on disk, or an unreadable one.
     """
     with commit_check._lock:
         checker = commit_check._load_checker()

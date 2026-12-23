@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -57,7 +58,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ],
         source_root=src,
     )
-    _git(tmp_path, "init", "-q", str(root))
+    _git(tmp_path, "init", "-q", "-b", "main", str(root))
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "clean")
     clean = _git(root, "rev-parse", "HEAD").stdout.strip()
@@ -153,11 +154,6 @@ def test_the_hook_allows_a_clean_tag_while_the_gate_denies_it_because_head_is_st
     assert _gate_denies(repo, "git push origin v1")
 
 
-def test_a_push_that_publishes_nothing_passes_the_shipped_hook_while_head_is_stale(repo: Path) -> None:
-    result = _push(repo, "origin", "HEAD~1:refs/heads/main")
-    assert result.returncode == 0, result.stderr
-
-
 @pytest.mark.parametrize("which", range(3))
 def test_a_setup_snippet_stops_a_stale_push(repo: Path, which: int) -> None:
     _install_hook(repo, "#!/bin/sh\n" + _snippets()[which])
@@ -166,62 +162,92 @@ def test_a_setup_snippet_stops_a_stale_push(repo: Path, which: int) -> None:
     assert "PUSH BLOCKED" in result.stderr
 
 
-@pytest.mark.parametrize("remote", ["origin", "fork"])
-@pytest.mark.parametrize("which", range(3))
-def test_a_setup_snippet_behind_a_stdin_reader_stops_a_stale_push(
-    repo: Path, tmp_path: Path, which: int, remote: str
-) -> None:
-    """The refs are gone before the check runs, so it checks HEAD. `fork` leaves no
-    `origin` and no upstream, so there is no range to compare either."""
-    if remote == "fork":
-        _git(tmp_path, "init", "-q", "--bare", str(tmp_path / "fork.git"))
-        _git(repo, "remote", "remove", "origin")
-        _git(repo, "remote", "add", "fork", str(tmp_path / "fork.git"))
-    _install_hook(repo, "#!/bin/sh\ncat >/dev/null\n" + _snippets()[which])
-    result = _push(repo, remote, "HEAD:refs/heads/main")
-    assert result.returncode != 0, result.stderr
-    assert "No refs reached this check on stdin" in result.stderr
-
-
 def test_a_shipped_wrapper_without_a_graph_change_allows_a_clean_branch(repo: Path) -> None:
     result = _push(repo, "origin", "HEAD~1:refs/heads/release")
     assert result.returncode == 0, result.stderr
 
 
-OLD_CALLS = [
-    '$PY "$DIR/kg_pre_push.py"',
-    '"$PY" "$DIR/kg_pre_push.py" || exit 1',
-    '  $PY "$(dirname "$0")/kg_pre_push.py" || exit $?',
-    '  $PY "$(dirname "$0")/kg_pre_push.py" || kg_status=$?',
-    'python3 .githooks/kg_pre_push.py',
-]
-UNTOUCHED = [
-    "# NOTE: kg_pre_push.py reads stdin; see kg_pre_push.py",
-    '[ -f "$DIR/kg_pre_push.py" ] || exit 0',
-    'CHECK="$DIR/kg_pre_push.py"',
-    'if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then',
-]
+WRAPPERS = ["shipped behind a reader", "snippet 0", "snippet 1", "snippet 2", "snippet behind a reader"]
 
 
-def test_the_setup_command_adds_the_arguments_to_an_installed_call(tmp_path: Path) -> None:
-    fences = re.findall(r"^([ \t]*)```sh\n(.*?)^\1```$", SETUP.read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL)
-    (command,) = [textwrap.dedent(body) for _, body in fences if "sed -E" in body]
-    hook = tmp_path / "pre-push"
-    hook.write_bytes(("\n".join(["#!/bin/sh", *UNTOUCHED, *OLD_CALLS]) + "\n").encode("utf-8"))
-    hook.chmod(0o755)
-    command = command.replace("<hooks dir>", tmp_path.as_posix())
+def _install_chain(root: Path, name: str) -> None:
+    if name == "shipped behind a reader":
+        _install_hook(root)
+        hook = root / ".git" / "hooks" / "pre-push"
+        hook.replace(hook.with_name("kg-pre-push"))
+        _install_hook(root, '#!/bin/sh\ncat >/dev/null\nsh "$(dirname "$0")/kg-pre-push" "$@"\n')
+    elif name == "snippet behind a reader":
+        _install_hook(root, "#!/bin/sh\ncat >/dev/null\n" + _snippets()[0])
+    else:
+        _install_hook(root, "#!/bin/sh\n" + _snippets()[int(name[-1])])
 
-    for _ in range(2):
-        subprocess.run(["sh", "-c", command], check=True, capture_output=True)
 
-    lines = hook.read_text(encoding="utf-8").splitlines()
-    assert lines[1 : 1 + len(UNTOUCHED)] == UNTOUCHED
-    assert lines[1 + len(UNTOUCHED) :] == [
-        call.replace('kg_pre_push.py"', 'kg_pre_push.py" "$@"') if 'py"' in call else call + ' "$@"'
-        for call in OLD_CALLS
-    ]
-    assert hook.stat().st_mode & 0o100
-    assert not list(tmp_path.glob("pre-push.*"))
+@pytest.mark.parametrize("wrapper", ["shipped behind a reader", "snippet behind a reader"])
+def test_a_hook_that_loses_the_refs_still_blocks_a_stale_main(repo: Path, wrapper: str) -> None:
+    _install_chain(repo, wrapper)
+    result = _push(repo, "origin", "main")
+    assert result.returncode != 0, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+
+
+@pytest.mark.parametrize("wrapper", ["shipped", *WRAPPERS])
+def test_a_push_with_nothing_to_publish_only_warns_on_a_branch(repo: Path, wrapper: str) -> None:
+    if wrapper != "shipped":
+        _install_chain(repo, wrapper)
+    _git(repo, "checkout", "-q", "-b", "work")
+    result = _push(repo, "origin", "HEAD~1:refs/heads/feature")
+    assert result.returncode == 0, result.stderr
+    assert "Warning only" in result.stderr
+
+
+def test_a_push_with_nothing_to_publish_on_a_stale_main_is_blocked(repo: Path) -> None:
+    """git passes no refs, so the check reads HEAD and the checked-out branch, which is main."""
+    result = _push(repo, "origin", "HEAD~1:refs/heads/feature")
+    assert result.returncode != 0, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+
+
+def _untracked(repo: Path, tmp_path: Path) -> None:
+    _git(repo, "rm", "-q", "--cached", "knowledge/code_graph.db")
+    _git(repo, "commit", "-q", "-m", "untrack the graph")
+
+
+def _lfs_pointer(repo: Path, tmp_path: Path) -> None:
+    """The commit holds a pointer, as Git LFS stores it, and the working tree holds the database."""
+    pointer = tmp_path / "pointer"
+    pointer.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n")
+    blob = _git(repo, "hash-object", "-w", "--no-filters", str(pointer)).stdout.strip()
+    _git(repo, "update-index", "--cacheinfo", f"100644,{blob},knowledge/code_graph.db")
+    _git(repo, "commit", "-q", "-m", "store a pointer")
+
+
+def _submodule(repo: Path, tmp_path: Path) -> None:
+    source = tmp_path / "graphs"
+    _git(tmp_path, "init", "-q", "-b", "main", str(source))
+    shutil.copy(repo / "knowledge" / "code_graph.db", source / "code_graph.db")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "graph")
+    _git(repo, "rm", "-q", "-r", "knowledge")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "knowledge")
+    _git(repo, "commit", "-q", "-m", "graph submodule")
+
+
+def _other_case(repo: Path, tmp_path: Path) -> None:
+    if not (repo / "Knowledge").is_dir():
+        pytest.skip("this file system is case-sensitive")
+    _configure_graph(repo, "Knowledge/code_graph.db")
+
+
+@pytest.mark.parametrize("arrange", [_untracked, _lfs_pointer, _submodule, _other_case])
+def test_a_graph_the_commit_cannot_supply_is_read_from_disk(
+    repo: Path, tmp_path: Path, arrange: Callable[[Path, Path], None]
+) -> None:
+    arrange(repo, tmp_path)
+    for ref in ("refs/heads/main", "refs/heads/topic"):
+        result = _push(repo, "origin", f"HEAD:{ref}")
+        assert result.returncode != 0, (ref, result.stderr)
+        assert "PUSH BLOCKED" in result.stderr
+    assert all("push blocked" in reason for reason in _gate_reasons(repo, "git push"))
 
 
 def _configure_graph(repo: Path, value: str) -> None:
