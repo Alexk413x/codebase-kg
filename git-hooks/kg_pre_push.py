@@ -54,8 +54,15 @@ no check.
 The changeset comes from git's pre-push stdin (one `<local_ref> <local_sha>
 <remote_ref> <remote_sha>` line per pushed ref), so it reflects exactly what is
 being pushed — any branch, new branches (diffed from the merge-base with the
-remote default, or every not-yet-remote commit), skipping ref deletions. A manual
-run without stdin falls back to `@{u}...HEAD` / `origin/<default>...HEAD`.
+remote default, or every not-yet-remote commit), skipping ref deletions. A run
+with no refs on stdin checks `HEAD`, against `@{u}...HEAD` or
+`origin/<default>...HEAD`.
+
+git also runs the hook for a push that publishes nothing, with empty stdin. A
+hook that read stdin before this check leaves the same empty stdin, so empty
+means "nothing to publish" only when the caller passes `--stdin-first` in front
+of git's arguments. The shipped `pre-push` does. A call added to another hook
+does not, and checks `HEAD`.
 
 This script has **no dependency** on the codebase-kg MCP package (sqlite3 is
 stdlib), so it can be copied straight into any repo's hooks and runs anywhere
@@ -84,6 +91,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 DEFAULT_GRAPH = "knowledge/code_graph.db"
+
+# The caller's statement that nothing read the hook's stdin before this check.
+STDIN_FIRST = "--stdin-first"
 
 # Fallback only. When the graph declares `covers` (schema v3+) that declaration
 # wins outright, because it is the repo's own statement of what should be mapped
@@ -431,16 +441,29 @@ def load_config(repo: Path) -> dict[str, str]:
     return {}
 
 
-def graph_path(cfg: dict[str, str]) -> str:
-    """Graph path relative to the repo root, as it appears in `git diff` output.
-    `kg_path` is honored so a checkout predating the rename keeps working."""
+def graph_path(repo: Path, cfg: dict[str, str]) -> str:
+    """The graph path relative to the repo root, as git names it.
+
+    A configured path can be absolute, and git resolves none of those. A path
+    outside the repo comes back absolute. `kg_path` is honored so a checkout
+    predating the rename keeps working.
+    """
     raw = cfg.get("graph_path") or cfg.get("kg_path") or DEFAULT_GRAPH
-    return raw.replace("\\", "/").removeprefix("./")
+    rel = raw.replace("\\", "/").removeprefix("./")
+    target = Path(os.path.realpath(repo / rel))
+    for parent in target.parents:
+        # `samefile` also matches a root spelled through a link or in another case.
+        try:
+            if os.path.samefile(parent, repo):
+                return target.relative_to(parent).as_posix()
+        except OSError:
+            continue
+    return target.as_posix()
 
 
 def find_graph_rel(repo: Path, cfg: dict[str, str]) -> str | None:
     """`graph_path` when the working tree has that file, else None."""
-    rel = graph_path(cfg)
+    rel = graph_path(repo, cfg)
     return rel if (repo / rel).is_file() else None
 
 
@@ -890,7 +913,15 @@ def standing_line(stale: list[str], nodes: list[str], graph_rel: str) -> str:
 
 # --- the push rule: one function for the git hook and the agent gate ---------
 def graph_blob(rev: str, rel: str) -> bytes | None:
-    """The graph file as committed at `rev`, or None when that commit has no such file."""
+    """The graph file as committed at `rev`, or None when that commit has no such file.
+
+    An absolute `rel` is a graph outside the repo, which no commit holds: it is read from disk.
+    """
+    if os.path.isabs(rel):
+        try:
+            return Path(rel).read_bytes()
+        except OSError:
+            return None
     try:
         proc = subprocess.run(
             ["git", "show", f"{rev}:{rel}"], cwd=GIT_CWD, capture_output=True, check=False
@@ -910,14 +941,14 @@ class TipGraph(NamedTuple):
 
 
 @contextmanager
-def tip_graph(rev: str, cfg: dict[str, str]) -> Iterator[TipGraph | None]:
+def tip_graph(repo: Path, rev: str, cfg: dict[str, str]) -> Iterator[TipGraph | None]:
     """The graph committed at `rev`, as a temporary file for the length of the block.
 
     Yields None when that commit has no readable graph. A push is checked against
     the graph in the commit it publishes. A graph refreshed in the working tree and
     not committed does not count.
     """
-    rel = graph_path(cfg)
+    rel = graph_path(repo, cfg)
     data = graph_blob(rev, rel)
     fd, name = tempfile.mkstemp(suffix=".db")
     try:
@@ -962,7 +993,7 @@ def stale_for_tips(repo: Path, revs: list[str]) -> Verdict | None:
     nodes: set[str] = set()
     graph_rel: str | None = None
     for rev in dict.fromkeys(revs):
-        with tip_graph(rev, cfg) as tip:
+        with tip_graph(repo, rev, cfg) as tip:
             if tip is None:
                 continue
             graph_rel = tip.rel
@@ -1183,30 +1214,34 @@ def main() -> int:
     crashing is worse than no staleness check.
     """
     try:
-        return _run(git_invoked=len(sys.argv) > 1)
+        return _run(sys.argv[1:])
     except Exception as exc:  # noqa: BLE001 - never fail a push over this
         sys.stderr.write(f"[codebase-kg] staleness check did not run: {exc}\n")
         return 0
 
 
-def _run(git_invoked: bool = False) -> int:
-    """Run the check. Returns 1 only for unacknowledged stale mapped files in a push.
+def _run(args: list[str]) -> int:
+    """Run the check. Returns 1 only for unacknowledged stale mapped files.
 
-    git passes its remote arguments on every call. With no refs on stdin, git
-    has nothing to publish, so the hook returns without checking anything.
+    `args` are the hook's own: `--stdin-first` when the wrapper passes it, then
+    git's remote name and URL when git ran the hook.
     """
+    stdin_first = args[:1] == [STDIN_FIRST]
+    git_args = args[1:] if stdin_first else args
     if os.environ.get("SKIP_KG", "").strip():
         return 0
     repo = Path(_git("rev-parse", "--show-toplevel").strip() or ".").resolve()
     cfg = load_config(repo)
 
     # git feeds the pushed refs on stdin — that is the authoritative changeset.
-    # Only when stdin is empty (manual invocation) fall back to guessing a range.
-    stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
+    # Without them, check HEAD against a guessed range. `sys.stdin` is None when
+    # the calling hook closed it.
+    stdin = sys.stdin
+    stdin_text = "" if stdin is None or stdin.isatty() else stdin.read()
     refs = parse_push_refs(stdin_text)
     if refs and not push_tips(refs):
         return 0  # only ref deletions: no commits are published
-    if not refs and git_invoked:
+    if stdin_first and git_args and not stdin_text.strip():
         return 0  # git runs the hook for a push with nothing to publish
     if refs:
         pairs = [
@@ -1216,9 +1251,8 @@ def _run(git_invoked: bool = False) -> int:
         ]
     else:
         rng = push_range()
-        if rng is None:
-            return 0  # nothing to compare against — advisory checks stay quiet
-        pairs = [("HEAD", changed_files(rng))]
+        # Without a range there is no change set, and HEAD's staleness still counts.
+        pairs = [("HEAD", changed_files(rng) if rng else [])]
 
     unmapped: dict[str, None] = {}
     deleted: dict[str, None] = {}
@@ -1228,7 +1262,7 @@ def _run(git_invoked: bool = False) -> int:
     graph_rel: str | None = None
     suspect_lines: list[tuple[int, str]] = []
     for rev, changed in pairs:
-        with tip_graph(rev, cfg) as tip:
+        with tip_graph(repo, rev, cfg) as tip:
             if tip is None:
                 continue
             root = norm_root(cfg.get("root") or tip.graph.root)
@@ -1257,11 +1291,13 @@ def _run(git_invoked: bool = False) -> int:
     unacknowledged = bool(stale_list) and not acknowledged(stale_list)
     findings = Findings(list(unmapped), list(deleted), list(drifted))
     if graph_rel is None:
-        graph_rel = graph_path(cfg)
+        graph_rel = graph_path(repo, cfg)
     if any(findings):
         _emit(findings, graph_rel, blocked=unacknowledged)
     if stale_list:
         _emit_stale(stale_list, list(nodes), graph_rel, "", unacknowledged)
+    if unacknowledged and git_args and not refs:
+        sys.stderr.write("[codebase-kg] No refs reached this check on stdin, so it checked HEAD.\n")
     if suspect_lines:
         sys.stderr.write(max(suspect_lines, key=lambda item: item[0])[1] + "\n")
     return 1 if unacknowledged else 0

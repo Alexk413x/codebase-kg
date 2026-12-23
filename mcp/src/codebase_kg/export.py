@@ -16,7 +16,6 @@ merged back into a full document — not for rebuilding the graph from.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sqlite3
 import sys
 from collections.abc import Collection
@@ -81,48 +80,6 @@ def read_known_issues(conn: sqlite3.Connection) -> list[KnownIssue]:
     ]
 
 
-def document_digest(doc: dict[str, object]) -> str:
-    """SHA-256 of an export document as written, without its `exported_from` key.
-
-    The digest is of the content, not of the database file. A build compares it with
-    the graph it would replace, so a change to any row shows, and a row reordered by
-    SQLite does not.
-    """
-    body = {k: v for k, v in doc.items() if k != "exported_from"}
-    return hashlib.sha256((cli.dumps(body, indent=2) + "\n").encode("utf-8")).hexdigest()
-
-
-def graph_document(source: Path, ids: Collection[str] | None = None) -> dict[str, object]:
-    """The export document for the graph at `source`, with its `exported_from` digest.
-
-    Raises `StoreError`, `sqlite3.DatabaseError`, `RequirementFormatError` or any other
-    error the read raises. The caller reports it.
-    """
-    graph = CodeGraph(source)
-    try:
-        nodes = graph.all_nodes() if ids is None else graph.nodes(list(ids))
-        doc = codec.to_dict(
-            graph.meta,
-            nodes,
-            graph.sources(),
-            requirements=graph.read(read_requirements),
-            known_issues=graph.read(read_known_issues),
-        )
-    finally:
-        graph.close()
-    doc["exported_from"] = document_digest(doc)
-    return doc
-
-
-def graph_digest(source: Path) -> str | None:
-    """The digest a build compares with, or None when `source` cannot be read."""
-    try:
-        doc = graph_document(source)
-    except Exception:  # noqa: BLE001 - an unreadable graph has no digest to match
-        return None
-    return str(doc["exported_from"])
-
-
 def main(argv: list[str] | None = None) -> int:
     cli.use_utf8()
     ap = argparse.ArgumentParser(
@@ -150,14 +107,30 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         source = found
-    ids = None
-    if args.ids:
-        ids = [i.strip() for i in args.ids.split(",") if i.strip()]
     try:
-        doc = graph_document(source, ids)
+        graph = CodeGraph(source)
     except StoreError as exc:
         sys.stderr.write(f"[codebase-kg] {exc}\n")
         return 1
+
+    try:
+        if args.ids:
+            wanted = [i.strip() for i in args.ids.split(",") if i.strip()]
+            nodes = graph.nodes(wanted)
+            missing = sorted(set(wanted) - {n.id for n in nodes})
+            if missing:
+                sys.stderr.write(f"[codebase-kg] no such node(s): {', '.join(missing)}\n")
+        else:
+            nodes = graph.all_nodes()
+        requirements = graph.read(read_requirements)
+        known_issues = graph.read(read_known_issues)
+        doc = codec.to_dict(
+            graph.meta,
+            nodes,
+            graph.sources(),
+            requirements=requirements,
+            known_issues=known_issues,
+        )
     except (sqlite3.DatabaseError, RequirementFormatError) as exc:
         sys.stderr.write(f"[codebase-kg] cannot export {source}: {exc}\n")
         return 1
@@ -166,11 +139,8 @@ def main(argv: list[str] | None = None) -> int:
             f"[codebase-kg] cannot export {source}: {type(exc).__name__}: {exc}\n"
         )
         return 1
-
-    if ids:
-        missing = sorted(set(ids) - {n["id"] for n in doc["nodes"]})  # type: ignore[index]
-        if missing:
-            sys.stderr.write(f"[codebase-kg] no such node(s): {', '.join(missing)}\n")
+    finally:
+        graph.close()
 
     text = cli.dumps(doc, indent=args.indent)
     if args.out:
@@ -179,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             sys.stderr.write(f"[codebase-kg] cannot write {args.out}: {exc}\n")
             return 1
-        print(f"[codebase-kg] wrote {args.out} ({len(doc['nodes'])} nodes)")  # type: ignore[arg-type]
+        print(f"[codebase-kg] wrote {args.out} ({len(doc['nodes'])} nodes)")
     else:
         # Bytes, not console-encoded text: git's textconv driver reads this
         # stdout directly, and a cp1252 console cannot encode the em-dashes and

@@ -188,7 +188,6 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
         pushes = script.find_pushes(script.powershell_to_shell(command) if tool == "PowerShell" else command, Path(cwd))
     except ValueError:
         return {}
-    commits = re.search(r"\bcommit\b", command) is not None
     checked: dict[Path, tuple[list[str], str] | None] = {}
     skips: list[Found] = []
     for push in pushes:
@@ -205,7 +204,7 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
         if seen is not None:
             seen.append((repo, *found))
         if not prompts or not _wants_skip(script, push.env, len(found[0])):
-            return _pre("deny", deny_reason(*found, prompts, commits))
+            return _pre("deny", deny_reason(*found, prompts, push.after_commit))
         if not any(repo == listed for listed, _, _ in skips):
             skips.append((repo, *found))
     # A push with no skip is denied above before anyone is asked: one command can hold both.

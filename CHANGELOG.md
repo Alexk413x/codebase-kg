@@ -18,8 +18,14 @@ All notable changes to the `codebase-kg` plugin.
   `/codebase-kg:setup` in each repo to update the copy before the next build there.
   Files with an f-string, and files with a bare carriage return, keep the raw digest.
 - The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It reads
-  the refs git lists on stdin, and each commit's graph from that commit. A push that publishes no
-  stale commit is not blocked, and a push with nothing to publish is not checked even when `HEAD` is stale.
+  the refs git lists on stdin, and each commit's graph from that commit. A `graph_path` inside the
+  repo, absolute or relative, is read from that commit. A path outside the repo is read from disk. A
+  push that publishes no stale commit is not blocked.
+- The shipped `pre-push` wrapper passes `--stdin-first` and git's arguments to the check, so a push
+  with nothing to publish is not checked even when `HEAD` is stale. A repo's own hook that calls the
+  check passes git's arguments only. There, a push that sends no refs on stdin is checked against
+  `HEAD`, so a line that reads stdin first cannot open the check. Run `/codebase-kg:setup` in each
+  repo to update the installed checker and wrapper.
 - The agent push gate reads the graph from the committed `HEAD`, as the git hook does. A refreshed
   graph that is not committed does not clear the block. A command that commits and then pushes is
   still denied, and the deny says the commit in that command does not count.
@@ -31,9 +37,6 @@ All notable changes to the `codebase-kg` plugin.
 ### Fixed
 
 - A `KG_STALE_ACK` with a non-ASCII digit no longer opens the git pre-push check.
-- A build from an export refuses when the graph file changed after the export was read, instead of
-  overwriting that change. `build --force` replaces the target anyway, for a merged document or a
-  target that cannot be read.
 
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 

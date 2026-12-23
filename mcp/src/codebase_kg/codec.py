@@ -37,7 +37,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Keys of the top-level document that are graph config rather than node data.
 _META_KEYS = ("codebase", "root", "counterpart", "language", "generated", "covers", "exempt")
-_DATA_KEYS = ("nodes", "requirements", "known_issues", "extra", "sources", "exported_from")
+_DATA_KEYS = ("nodes", "requirements", "known_issues", "extra", "sources")
 
 _Row = TypeVar("_Row", Requirement, RequirementLink, KnownIssue)
 
@@ -53,7 +53,6 @@ class Decoded:
     sources: dict[str, str]
     requirements: list[Requirement]
     known_issues: list[KnownIssue]
-    exported_from: str | None = None  # the graph file's digest when the export was read
 
 
 def to_dict(
@@ -62,7 +61,6 @@ def to_dict(
     sources: dict[str, str] | None = None,
     requirements: list[Requirement] | None = None,
     known_issues: list[KnownIssue] | None = None,
-    exported_from: str | None = None,
 ) -> dict[str, Any]:
     # Both shapes are defined once, on the model. Restating the field list here
     # is how an added field silently stops round-tripping: a test that feeds
@@ -85,8 +83,6 @@ def to_dict(
     # an author reads past, not something anyone edits by hand.
     if sources:
         doc["sources"] = dict(sorted(sources.items()))
-    if exported_from:
-        doc["exported_from"] = exported_from
     return doc
 
 
@@ -192,7 +188,6 @@ def decode(doc: Any) -> Decoded:
             known_issue_from_dict(raw, f"known_issues[{i}]")
             for i, raw in enumerate(_rows(doc, "known_issues"))
         ],
-        exported_from=doc.get("exported_from") if isinstance(doc.get("exported_from"), str) else None,
     )
 
 

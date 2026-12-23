@@ -78,6 +78,7 @@ class Push(NamedTuple):
     cwd: Path
     env: dict[str, str]
     deletes_only: bool = False
+    after_commit: bool = False  # an earlier part of the command runs `git commit`
 
 
 def _program(token: str) -> str:
@@ -208,6 +209,19 @@ def _pushes_nothing(args: list[str]) -> bool:
     return False
 
 
+def _subcommand(args: list[str]) -> int:
+    """The index of the subcommand in `git <args>`, or `len(args)` when there is none."""
+    i = 0
+    while i < len(args):
+        if args[i] == "-C" or args[i] in _GIT_OPTS_WITH_VALUE:
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            return i
+    return len(args)
+
+
 def _git_push(args: list[str], cwd: Path) -> tuple[Path, bool] | None:
     """The directory `git <args>` pushes from and whether it only deletes refs,
     or None when it is not a push.
@@ -257,7 +271,11 @@ def _inner_command(prog: str, rest: list[str]) -> str | None:
 
 
 def find_pushes(
-    command: str, cwd: Path, env: dict[str, str] | None = None, depth: int = 0
+    command: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    depth: int = 0,
+    commits: list[bool] | None = None,
 ) -> list[Push]:
     """Every `git push` in `command`, with the directory and env each one runs in.
 
@@ -268,6 +286,8 @@ def find_pushes(
     """
     pushes: list[Push] = []
     exported = dict(env or {})
+    # Shared with the inner commands, so a commit inside `bash -c` counts for a later push.
+    commits = [] if commits is None else commits
     for seg in _segments(command):
         i, prefix, wrapper, positionals = 0, {}, "", 0
         while i < len(seg):
@@ -299,13 +319,16 @@ def find_pushes(
                     name, _, value = token.partition("=")
                     exported[name] = value
         elif prog == "git":
+            sub = _subcommand(rest)
+            if rest[sub : sub + 1] == ["commit"]:
+                commits.append(True)
             push = _git_push(rest, cwd)
             if push is not None:
-                pushes.append(Push(push[0], {**exported, **prefix}, push[1]))
+                pushes.append(Push(push[0], {**exported, **prefix}, push[1], bool(commits)))
         elif depth < _MAX_DEPTH:
             inner = _inner_command(prog, rest)
             if inner is not None:
-                pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1)
+                pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1, commits)
     return pushes
 
 
@@ -400,7 +423,6 @@ def _run(data: dict[str, object]) -> None:
         pushes = find_pushes(powershell_to_shell(command) if tool == "PowerShell" else command, base)
     except ValueError:
         return
-    commits = re.search(r"\bcommit\b", command) is not None
     checked: dict[Path, tuple[list[str], str] | None] = {}
     for push in pushes:
         if push.deletes_only or skip_kg(push.env):
@@ -416,7 +438,7 @@ def _run(data: dict[str, object]) -> None:
         stale, graph_rel = result
         if allowed_by_env(push.env, len(stale)):
             continue
-        emit_deny(deny_reason(stale, graph_rel, commits))
+        emit_deny(deny_reason(stale, graph_rel, push.after_commit))
         return
 
 

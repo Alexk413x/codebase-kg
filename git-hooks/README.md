@@ -57,13 +57,14 @@ itself got 113 stale files where the truth was 47.
 
 ## The one thing that blocks
 
-The gate applies to a push that targets `main` or `master`. On a push to any other branch, the
-hook reports the same stale files as a warning and exits 0.
+The gate applies to a push on every branch. The hook reads the refs that git lists on stdin, and
+checks each pushed commit against the graph committed in that same commit.
 
 `pre-push` exits non-zero when any **mapped file is stale**: its contents no longer match the digest
 recorded when the graph was built. The gate covers every stale file, including the files this push
 touches. Nothing else blocks — not the change-set findings, not an error inside the check itself,
-and never `pre-commit`. A push that only deletes refs publishes no commits, so it passes.
+and never `pre-commit`. A push that only deletes refs publishes no commits, so it passes. So does
+a push with nothing to publish, through the shipped `pre-push` wrapper.
 
 A commit is provisional; a push is publication. The remote records the code, and a graph that lags
 the code at that point stays wrong for everyone who reads it. To push, refresh the graph first, or
@@ -205,7 +206,7 @@ above.
 
 **Repo that already has a `pre-push`:** don't overwrite it. Copy `kg_pre_push.py` in and add these
 lines near the top — **before anything that reads stdin**, since git feeds the pushed refs there and
-this check consumes them:
+this check consumes them. `"$@"` hands the check git's own arguments:
 
 ```sh
 PY=
@@ -213,9 +214,15 @@ for candidate in "py -3" python3 python; do
   if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
 done
 if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
-  $PY "$(dirname "$0")/kg_pre_push.py" || exit $?
+  $PY "$(dirname "$0")/kg_pre_push.py" "$@" || exit $?
 fi
 ```
+
+Don't add `--stdin-first` to this call. The shipped wrapper passes it to say that nothing read stdin
+before the check, so empty stdin means there is nothing to publish. In a hook of your own, a line
+that reads stdin first leaves the same empty stdin. Without the flag, the check then checks `HEAD`
+and still blocks a stale push. The cost: in your own hook, a push with nothing to publish is blocked
+while `HEAD` is stale.
 
 Don't append `|| true`. The checker returns non-zero only for unacknowledged stale files — it catches
 its own errors and returns 0 — so swallowing the status leaves you with the reporting and none of the
@@ -229,8 +236,12 @@ the call, capture the status and re-raise it at the end instead of exiting inlin
 
 ```sh
 kg_status=0
+PY=
+for candidate in "py -3" python3 python; do
+  if $candidate -c "" </dev/null >/dev/null 2>&1; then PY=$candidate; break; fi
+done
 if [ -n "$PY" ] && [ -f "$(dirname "$0")/kg_pre_push.py" ]; then
-  $PY "$(dirname "$0")/kg_pre_push.py" || kg_status=$?
+  $PY "$(dirname "$0")/kg_pre_push.py" "$@" || kg_status=$?
 fi
 
 # ... the repo's own gates ...

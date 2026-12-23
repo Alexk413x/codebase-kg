@@ -1055,7 +1055,9 @@ def test_a_git_push_that_publishes_nothing_is_not_checked_when_head_is_stale(
     first = _commit_graph(repo, ORIGINAL)
     _commit_source(repo, EDITED)
     _run_git("update-ref", "refs/remotes/origin/main", first)
-    monkeypatch.setattr(g.sys, "argv", ["kg_pre_push.py", "origin", "https://example.invalid/r.git"])
+    monkeypatch.setattr(
+        g.sys, "argv", ["kg_pre_push.py", "--stdin-first", "origin", "https://example.invalid/r.git"]
+    )
     monkeypatch.setattr(g.sys, "stdin", _Stdin(""))
 
     assert g.main() == 0
