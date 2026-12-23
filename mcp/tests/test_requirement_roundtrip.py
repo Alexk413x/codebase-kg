@@ -349,6 +349,7 @@ def test_an_older_graph_exports_as_before(repo: Path, version: int) -> None:
         doc = codec.to_dict(graph.meta, graph.all_nodes(), graph.sources())
     finally:
         graph.close()
+    doc["exported_from"] = export.document_digest(doc)
 
     exported = _export(old)
 

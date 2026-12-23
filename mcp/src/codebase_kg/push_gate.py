@@ -85,21 +85,19 @@ def _load() -> Any:
 
 
 def stale_files(repo: Path) -> tuple[list[str], str] | None:
-    """Repo-relative stale mapped files and the graph path, or None when there is no readable graph."""
+    """Repo-relative stale mapped files for the committed `HEAD`, and the graph path, or None.
+
+    The rule is the pre-push hook's (`stale_for_tips`), so both gates answer alike. None means
+    nothing to gate: no graph, or an unreadable one.
+    """
     with commit_check._lock:
         checker = commit_check._load_checker()
         checker.GIT_CWD = str(repo)
         try:
-            cfg = checker.load_config(repo)
-            graph_rel = checker.find_graph_rel(repo, cfg)
-            graph = checker.read_graph(repo / graph_rel) if graph_rel else None
-            if graph_rel is None or graph is None:
-                return None
-            root = checker.norm_root(cfg.get("root") or graph.root)
-            split = checker.repo_staleness(graph, root, ["HEAD"])
-            return [checker._root_to_rel(p, root) for p in split.stale], graph_rel
+            verdict = checker.stale_for_tips(repo, ["HEAD"])
         finally:
             checker.GIT_CWD = None
+    return None if verdict is None else (verdict.stale, verdict.graph_rel)
 
 
 def _listed(stale: list[str]) -> str:
@@ -107,9 +105,16 @@ def _listed(stale: list[str]) -> str:
     return shown + (f"\n  ... and {len(stale) - LIST_CAP} more" if len(stale) > LIST_CAP else "")
 
 
-def deny_reason(stale: list[str], graph_rel: str, prompts: bool = True) -> str:
+def deny_reason(stale: list[str], graph_rel: str, prompts: bool = True, commits: bool = False) -> str:
     """What the agent is told. `prompts` is False for a client that shows no permission prompt: there the
-    skip prefix would only be denied again, so the text does not offer it."""
+    skip prefix would only be denied again, so the text does not offer it. `commits` is True when the same
+    command also commits, so the commit in it is not in the graph the gate read."""
+    same_command = (
+        "This command also commits. The gate read the commits before the command ran, so that "
+        "commit does not count. Run the refresh and the commit in one command, then the push in a "
+        "later command.\n"
+        if commits else ""
+    )
     way_out = (
         f"If they asked you to push without the update, prefix the push: "
         f"KG_STALE_ACK={len(stale)} git push ... and they are asked to approve it. "
@@ -124,6 +129,7 @@ def deny_reason(stale: list[str], graph_rel: str, prompts: bool = True) -> str:
         "1. Run /codebase-kg:refresh.\n"
         f"2. Commit {graph_rel}.\n"
         "3. Run git push again.\n\n"
+        f"{same_command}"
         f"Only the user can accept this drift. {way_out}"
         "--no-verify does not skip this check."
     )
@@ -182,6 +188,7 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
         pushes = script.find_pushes(script.powershell_to_shell(command) if tool == "PowerShell" else command, Path(cwd))
     except ValueError:
         return {}
+    commits = re.search(r"\bcommit\b", command) is not None
     checked: dict[Path, tuple[list[str], str] | None] = {}
     skips: list[Found] = []
     for push in pushes:
@@ -198,7 +205,7 @@ def decide(args: dict[str, Any], seen: list[Found] | None = None) -> dict[str, A
         if seen is not None:
             seen.append((repo, *found))
         if not prompts or not _wants_skip(script, push.env, len(found[0])):
-            return _pre("deny", deny_reason(*found, prompts))
+            return _pre("deny", deny_reason(*found, prompts, commits))
         if not any(repo == listed for listed, _, _ in skips):
             skips.append((repo, *found))
     # A push with no skip is denied above before anyone is asked: one command can hold both.

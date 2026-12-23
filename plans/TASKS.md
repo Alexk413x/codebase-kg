@@ -2,9 +2,18 @@
 
 ## In progress
 
-
+- 2026-12-23, branch `fix/push-split` (PR 1 split): git hook checks the refs on stdin on every branch, each commit's graph from that commit, and returns without checking when git has nothing to publish; agent gate reads the committed `HEAD` graph; KG_STALE_ACK digit fix in the hook; glob parsing one per line; export and build refuse a lost write. Check: `mcp/tests/test_pre_push.py::test_a_git_push_that_publishes_nothing_is_not_checked_when_head_is_stale` and `mcp/tests/test_push_regressions.py` pass, full suite passes except the pre-existing `test_sessions` grace-period test.
 
 ## Planned
+
+- Push gate, command reader (branch `fix/known-bugs`, PR #33): a `(cd X && …)` subshell scope ends early after `<( )`, `>( )` or a `case` pattern, so the gate checks the wrong repo. Check: `(cd STALE && diff <(echo a) b; git push)` from a clean repo is denied.
+- Push gate, command reader: a stored value that contains a backtick (`MSG='… `git push` …'; git commit -m "$MSG"`) is read as a command substitution and denied. Check: that command is allowed when `HEAD` is clean and not denied when `HEAD` is stale only because of the value.
+- Push gate, command reader: a prefix assignment (`D=$STALE git status`) and `for`, `read`, `unset` set the wrong value for later `git -C $D`. Check: `D=$CLEAN; D=$STALE git status; git -C $D push` is decided by `$CLEAN`.
+- Push gate, command reader: `)>` and `)&>` do not close a `( )` subshell, so `(cd X && make)>log; git push` checks the wrong repo. Check: the same command with a space, `) > log`, is decided the same way.
+- Push gate, command reader: a bash -c or eval inner command with a quote in an expanded value raises, and the whole command is allowed. Check: `T="don't"; bash -c "echo $T"; git push` is decided as the stale case.
+- Push gate, command reader: a variable set on the same line as a `git -C` or `cd` path (`A=/r B=$A/x; git -C $B push`) is not resolved. Check: that push is decided by `/r/x`.
+- Push gate, environment variables: a variable set only in the environment is not resolved in `git -C` or `cd`. Check: a test with `git -C $UNSET push` where the variable is set in the gate's environment.
+- Push gate, agent gate: a clean tag push while `HEAD` is stale is denied by the gate and allowed by the hook. This is the deliberate difference in CHANGELOG; the check is the test in `mcp/tests/test_push_regressions.py`.
 
 ## Done
 

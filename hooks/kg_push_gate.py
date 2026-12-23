@@ -334,22 +334,17 @@ def _load_checker():
 def stale_files(repo: Path) -> tuple[list[str], str] | None:
     """Repo-relative stale mapped files and the graph path, or None.
 
-    None means nothing to gate: no graph, or an unreadable one. The comparison is
-    the pre-push hook's, against `HEAD`. The checker reads git from the working
-    directory, so this moves there first.
+    The rule is the pre-push hook's (`stale_for_tips`) on the committed `HEAD`, so a
+    refreshed graph that is not committed does not clear the block. None means
+    nothing to gate: no graph, or an unreadable one.
     """
     checker = _load_checker()
-    os.chdir(repo)
-    cfg = checker.load_config(repo)
-    graph_rel = checker.find_graph_rel(repo, cfg)
-    if graph_rel is None:
-        return None
-    graph = checker.read_graph(repo / graph_rel)
-    if graph is None:
-        return None
-    root = checker.norm_root(cfg.get("root") or graph.root)
-    split = checker.repo_staleness(graph, root, ["HEAD"])
-    return [checker._root_to_rel(p, root) for p in split.stale], graph_rel
+    checker.GIT_CWD = str(repo)
+    try:
+        verdict = checker.stale_for_tips(repo, ["HEAD"])
+    finally:
+        checker.GIT_CWD = None
+    return None if verdict is None else (verdict.stale, verdict.graph_rel)
 
 
 def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
@@ -365,7 +360,15 @@ def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
     return False
 
 
-def deny_reason(stale: list[str], graph_rel: str) -> str:
+def deny_reason(stale: list[str], graph_rel: str, commits: bool = False) -> str:
+    """What the agent is told. `commits` is True when the same command also commits: the gate
+    reads the commits as they are before the command runs, so the commit in it does not count."""
+    same_command = (
+        "This command also commits. The gate read the commits before the command ran, so that "
+        "commit does not count. Run the refresh and the commit in one command, then the push in a "
+        "later command.\n"
+        if commits else ""
+    )
     shown = "\n".join(f"  ~ {p}" for p in stale[:LIST_CAP])
     more = f"\n  ... and {len(stale) - LIST_CAP} more" if len(stale) > LIST_CAP else ""
     return (
@@ -375,6 +378,7 @@ def deny_reason(stale: list[str], graph_rel: str) -> str:
         "1. Run /codebase-kg:refresh.\n"
         f"2. Commit {graph_rel}.\n"
         "3. Run git push again.\n\n"
+        f"{same_command}"
         f"To accept this drift on purpose, prefix the push: KG_STALE_ACK={len(stale)} git push ... "
         "--no-verify does not skip this check."
     )
@@ -396,6 +400,7 @@ def _run(data: dict[str, object]) -> None:
         pushes = find_pushes(powershell_to_shell(command) if tool == "PowerShell" else command, base)
     except ValueError:
         return
+    commits = re.search(r"\bcommit\b", command) is not None
     checked: dict[Path, tuple[list[str], str] | None] = {}
     for push in pushes:
         if push.deletes_only or skip_kg(push.env):
@@ -411,7 +416,7 @@ def _run(data: dict[str, object]) -> None:
         stale, graph_rel = result
         if allowed_by_env(push.env, len(stale)):
             continue
-        emit_deny(deny_reason(stale, graph_rel))
+        emit_deny(deny_reason(stale, graph_rel, commits))
         return
 
 

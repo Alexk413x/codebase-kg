@@ -17,6 +17,23 @@ All notable changes to the `codebase-kg` plugin.
   A git hook copy from before this change reads a comment-free baseline as drift. Run
   `/codebase-kg:setup` in each repo to update the copy before the next build there.
   Files with an f-string, and files with a bare carriage return, keep the raw digest.
+- The git pre-push check blocks a stale push on every branch, not only `main` and `master`. It reads
+  the refs git lists on stdin, and each commit's graph from that commit. A push that publishes no
+  stale commit is not blocked, and a push with nothing to publish is not checked even when `HEAD` is stale.
+- The agent push gate reads the graph from the committed `HEAD`, as the git hook does. A refreshed
+  graph that is not committed does not clear the block. A command that commits and then pushes is
+  still denied, and the deny says the commit in that command does not count.
+- The agent push gate and the git hook differ for a push of a clean tag while `HEAD` is stale: the
+  hook allows it, because it checks only the commits published, and the gate denies it, because it
+  checks `HEAD` on every push. A stale graph blocks every push through the gate.
+- A stored `covers` or `exempt` value is one glob per line. A comma or a leading `#` is part of the glob.
+
+### Fixed
+
+- A `KG_STALE_ACK` with a non-ASCII digit no longer opens the git pre-push check.
+- A build from an export refuses when the graph file changed after the export was read, instead of
+  overwriting that change. `build --force` replaces the target anyway, for a merged document or a
+  target that cannot be read.
 
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 
