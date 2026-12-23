@@ -73,12 +73,14 @@ Config (optional), from `.claude/codebase-kg.local.md` in the repo root:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import os
 import posixpath
 import re
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
@@ -156,9 +158,10 @@ def comment_free_sha(path: str, data: bytes) -> str:
 
     Anything the rule cannot read the same way on every Python, takes the raw
     digest instead, which is the stricter answer: a file that is not `.py`, a file
-    the tokenizer rejects, a file with a bare carriage return, and a file with an
-    f-string (3.12 tokenizes those differently from 3.9, so one interpreter's
-    comment-free digest would not match the other's).
+    the tokenizer rejects, a file with a bare carriage return, a comment-only line
+    after a backslash, an f-string or t-string that holds a `#`, reuses its own
+    quote, or has a backslash or a line break in a field, and a t-string that has a
+    backslash anywhere.
 
     `git-hooks/kg_pre_push.py` carries a copy of this rule, and
     `tests/test_hook_parity.py` asserts the two agree.
@@ -172,7 +175,7 @@ def comment_free_sha(path: str, data: bytes) -> str:
         if "\r" in text:
             return content_sha(data)
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-        if _has_hash_in_fstring(tokens):
+        if not _reads_the_same_everywhere(tokens):
             return content_sha(data)
         comments = [tok for tok in tokens if tok.type == tokenize.COMMENT]
         # Each entry keeps its own line ending, so dropping the last line, which has
@@ -192,38 +195,72 @@ def comment_free_sha(path: str, data: bytes) -> str:
             before = line[:col]
             if before.strip():
                 entries[row - 1] = before.rstrip() + line[len(line.rstrip("\n")) :]
+            elif row > 1 and entries[row - 2].rstrip("\n").endswith("\\"):
+                # Dropping this line would join the line above to the line below.
+                return content_sha(data)
             else:
                 dropped.add(row - 1)
         kept = "".join(e for i, e in enumerate(entries) if i not in dropped)
         return content_sha(kept.encode(encoding))
-    except (SyntaxError, tokenize.TokenError, UnicodeError, LookupError, ValueError):
+    # SystemError: the 3.12 and 3.13 tokenizers raise it on some invalid f-strings.
+    except (SyntaxError, SystemError, tokenize.TokenError, UnicodeError, LookupError, ValueError):
         return content_sha(data)
 
 
-def _has_hash_in_fstring(tokens: list[tokenize.TokenInfo]) -> bool:
-    """Whether a `#` sits inside an f-string, where 3.9 and 3.12+ tokenize differently.
+def _reads_the_same_everywhere(tokens: list[tokenize.TokenInfo]) -> bool:
+    """Whether every supported Python finds the same comments in these tokens.
 
-    On 3.9 an f-string is one STRING token, so a `#` in its braces is text. On 3.12+
-    the same `#` is a COMMENT token between FSTRING_START and FSTRING_END, or a
-    `#` in FSTRING_MIDDLE. An f-string without a `#` reads the same on both.
+    Before 3.12 an f-string is one STRING token, and before 3.14 a t-string is a
+    NAME and a STRING. A quote reused inside a field ends that token early, and the
+    text after it reads as code and comments. Later tokenizers split the string, so
+    they refuse here whatever the earlier ones cannot read.
     """
-    depth = 0
+    quotes: list[str] = []  # the quotes of the f-strings and t-strings around a token
+    previous = tokens[0]
     for tok in tokens:
-        if tok.type == tokenize.STRING and _F_PREFIX.match(tok.string) and "#" in tok.string:
-            return True
-        if tok.type == _FSTRING_START:
-            depth += 1
-        elif tok.type == _FSTRING_END:
-            depth -= 1
-        elif depth and (tok.type == tokenize.COMMENT or (tok.type == _FSTRING_MIDDLE and "#" in tok.string)):
-            return True
-    return False
+        if tok.type == tokenize.ERRORTOKEN and tok.string.startswith(("'", '"')):
+            return False
+        if tok.type in _STRING_ENDS:
+            quotes.pop()
+        elif quotes:
+            if "#" in tok.string or (tok.type == _T_STRING_MIDDLE and "\\" in tok.string):
+                return False
+            if tok.start[0] != previous.end[0] and (previous.type != tokenize.NL or len(quotes[-1]) == 1):
+                return False
+            # The literal text of a string may hold its own backslashes and escaped quotes.
+            around = quotes[:-1] if tok.type in _STRING_MIDDLES else quotes
+            if around and ("\\" in tok.string or any(q in tok.string for q in around)):
+                return False
+            if tok.type == tokenize.STRING and len(quotes[-1]) == 1 and "\n" in tok.string:
+                return False
+        if tok.type in _STRING_STARTS:
+            quotes.append(tok.string.lstrip(string.ascii_letters))
+        elif tok.type == tokenize.STRING:
+            literal = _as_fstring(previous, tok)
+            if literal is not None:
+                if "#" in literal or (literal != tok.string and "\\" in literal):
+                    return False
+                # Raises SyntaxError when a reused quote cut the token short.
+                ast.parse(literal, mode="eval")
+        previous = tok
+    return True
+
+
+def _as_fstring(previous: tokenize.TokenInfo, tok: tokenize.TokenInfo) -> str | None:
+    """The source of an f-string that `tok` holds whole, a t-string spelled as one."""
+    if _F_PREFIX.match(tok.string):
+        return tok.string
+    prefix = previous.string.lower()
+    if previous.end == tok.start and prefix in ("t", "rt", "tr"):
+        return prefix.replace("t", "f") + tok.string
+    return None
 
 
 _F_PREFIX = re.compile(r"[rRbBuU]*[fF]")
-_FSTRING_START = getattr(tokenize, "FSTRING_START", -1)
-_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
-_FSTRING_END = getattr(tokenize, "FSTRING_END", -1)
+_STRING_STARTS = {getattr(tokenize, name, -1) for name in ("FSTRING_START", "TSTRING_START")}
+_STRING_MIDDLES = {getattr(tokenize, name, -1) for name in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")}
+_STRING_ENDS = {getattr(tokenize, name, -2) for name in ("FSTRING_END", "TSTRING_END")}
+_T_STRING_MIDDLE = getattr(tokenize, "TSTRING_MIDDLE", -1)
 
 
 def blob_digests(specs: list[str]) -> dict[str, str]:

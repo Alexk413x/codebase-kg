@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from codebase_kg import graph_merge
+from codebase_kg import build, export, graph_merge
 
 BASE: dict[str, Any] = {
     "codebase": "demo",
@@ -34,6 +34,40 @@ def _node(doc: dict[str, Any], node_id: str, **fields: Any) -> dict[str, Any]:
         if node["id"] == node_id:
             node.update(fields)
     return doc
+
+
+def _build_db(tmp_path: Path, name: str, doc: dict[str, Any]) -> Path:
+    path = tmp_path / f"{name}.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    db = tmp_path / f"{name}.db"
+    assert build.main([str(path), "-o", str(db), "--no-hash"]) == 0
+    return db
+
+
+def _exported(tmp_path: Path, name: str, doc: dict[str, Any]) -> dict[str, Any]:
+    out = tmp_path / f"{name}.export.json"
+    assert export.main([str(_build_db(tmp_path, name, doc)), "-o", str(out)]) == 0
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def _merge_dbs(tmp_path: Path, base: dict[str, Any], ours: dict[str, Any], theirs: dict[str, Any]) -> tuple[int, Path]:
+    dbs = [_build_db(tmp_path, n, d) for n, d in (("base", base), ("ours", ours), ("theirs", theirs))]
+    out = tmp_path / "merged.json"
+    code = graph_merge.main([str(dbs[1]), str(dbs[2]), "--base", str(dbs[0]), "-o", str(out)])
+    return code, out
+
+
+def _without_report() -> dict[str, Any]:
+    doc = _doc()
+    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != "report"]
+    return doc
+
+
+def _rule(req_id: str, text: str = "Must work.", **fields: Any) -> dict[str, Any]:
+    return {"id": req_id, "title": "A rule", "requirement": text, "origin": "stated", **fields}
+
+
+ISSUE = {"id": "KI-2", "node": "report", "symptom": "Breaks on zero."}
 
 
 def test_changes_to_two_different_nodes_merge() -> None:
@@ -179,22 +213,11 @@ def test_the_cli_writes_the_merged_document_when_nodes_do_not_overlap(tmp_path: 
 
 
 def test_two_graph_databases_merge_and_build(tmp_path: Path) -> None:
-    from codebase_kg import build
-
-    def build_db(name: str, doc: dict[str, Any]) -> Path:
-        path = tmp_path / f"{name}.json"
-        path.write_text(json.dumps(doc), encoding="utf-8")
-        db = tmp_path / f"{name}.db"
-        assert build.main([str(path), "-o", str(db), "--no-hash"]) == 0
-        return db
-
-    base_db = build_db("base", BASE)
-    ours_db = build_db("ours", _node(_doc(), "adder", description="Adds two numbers."))
-    theirs_db = build_db("theirs", _node(_doc(), "ranker", description="Ranks by score."))
-    out = tmp_path / "merged.json"
-
-    code = graph_merge.main(
-        [str(ours_db), str(theirs_db), "--base", str(base_db), "-o", str(out)]
+    code, out = _merge_dbs(
+        tmp_path,
+        BASE,
+        _node(_doc(), "adder", description="Adds two numbers."),
+        _node(_doc(), "ranker", description="Ranks by score."),
     )
 
     assert code == 0
@@ -227,14 +250,59 @@ def test_a_deleted_node_that_an_added_edge_still_names_stops_and_names_it() -> N
     assert "dangling:adder -> report" in conflicts
 
 
-def test_a_known_issue_on_a_deleted_node_stops_and_names_it() -> None:
-    ours = _doc()
-    ours["nodes"] = [n for n in ours["nodes"] if n["id"] != "report"]
-    theirs = _doc(known_issues=[{"id": "KI-2", "node_id": "report", "symptom": "x"}])
+def test_an_untouched_known_issue_merges_and_builds(tmp_path: Path) -> None:
+    code, out = _merge_dbs(
+        tmp_path,
+        _doc(known_issues=[ISSUE]),
+        _node(_doc(known_issues=[ISSUE]), "adder", description="Adds two numbers."),
+        _node(_doc(known_issues=[ISSUE]), "ranker", description="Ranks by score."),
+    )
 
-    _, conflicts = graph_merge.merge_documents(BASE, ours, theirs)
+    assert code == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["known_issues"][0]["node"] == "report"
+    assert build.main([str(out), "-o", str(tmp_path / "merged.db"), "--no-hash"]) == 0
 
-    assert "dangling:known_issue KI-2 -> report" in conflicts
+
+def test_a_known_issue_on_a_deleted_node_stops_and_names_it(tmp_path: Path) -> None:
+    base = _exported(tmp_path, "base", BASE)
+    ours = _exported(tmp_path, "ours", _without_report())
+    theirs = _exported(tmp_path, "theirs", _doc(known_issues=[ISSUE]))
+
+    _, conflicts = graph_merge.merge_documents(base, ours, theirs)
+
+    assert conflicts == ["dangling:known_issue KI-2 -> report"]
+
+
+def test_a_requirement_link_to_a_deleted_node_stops_and_names_it(tmp_path: Path) -> None:
+    linked = _rule("R1", links=[{"kind": "tested-by", "node": "report"}])
+    base = _exported(tmp_path, "base", _doc(requirements=[_rule("R1")]))
+    ours_doc = _without_report()
+    ours_doc["requirements"] = [_rule("R1")]
+    ours = _exported(tmp_path, "ours", ours_doc)
+    theirs = _exported(tmp_path, "theirs", _doc(requirements=[linked]))
+
+    _, conflicts = graph_merge.merge_documents(base, ours, theirs)
+
+    assert conflicts == ["dangling:requirement R1 -> report"]
+
+
+def test_a_merge_that_build_would_refuse_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    base = _doc(requirements=[_rule("AB-12"), _rule("R1")])
+    out = tmp_path / "merged.json"
+    out.write_text("earlier", encoding="utf-8")
+
+    code, out = _merge_dbs(
+        tmp_path,
+        base,
+        _doc(requirements=[_rule("R1")]),
+        _doc(requirements=[_rule("AB-12"), _rule("R1", "Runs after AB-12.")]),
+    )
+
+    assert code == 1
+    assert out.read_text(encoding="utf-8") == "earlier"
+    err = capsys.readouterr().err
+    assert "requirement 'R1'" in err
+    assert "Nothing was written" in err
 
 
 def test_a_duplicate_node_id_is_refused_not_dropped() -> None:

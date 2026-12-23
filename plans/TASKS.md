@@ -4,6 +4,8 @@
 
 ## Planned
 
+- Comment-free digest, type comments (own PR): `# noqa  # type: ignore` is dropped as an ordinary comment, so removing it reads as fresh. Check: `x = 1  # noqa  # type: ignore` and `x = 1` give different digests.
+- Graph merge, output (own PR): a merge of `.db` inputs prints one `wrote <temporary file>` line for each input. Check: a merge of three databases prints only the line that names the merged file.
 - Push checks, one acknowledgement (own PR): the git hook counts the stale files of the pushed commits and the agent gate counts those of `HEAD`, so for a push of another branch one `KG_STALE_ACK=<n>` cannot satisfy both when the counts differ. The gate needs the refs from the command. Check: with `HEAD` 1 file stale and branch `o` 2 files stale, one value lets `git push origin o` pass the gate and the hook.
 - Git hook, temporary files (own PR): a committed graph in WAL mode leaves `tmp*.db-wal` and `tmp*.db-shm` in the temporary folder after each push check. Check: after a push check of a WAL graph the folder holds no new file.
 - Git hook, ref names with spaces (own PR): a refspec such as `HEAD@{1 day ago}:refs/heads/x` gives a stdin line that `parse_push_refs` drops, so the push is judged as one with no refs. Check: that push of a stale commit to a feature branch is blocked.
@@ -18,6 +20,8 @@
 - Push gate, agent gate: a clean tag push while `HEAD` is stale is denied by the gate and allowed by the hook. This is the deliberate difference in CHANGELOG; the check is the test in `mcp/tests/test_push_regressions.py`.
 
 ## Done
+
+- 2026-12-23, branch `fix/merge-known-issues`: `kg_cli.py merge` accepts a graph with a known issue, stops on a requirement link to a removed node, and writes nothing when `build` refuses the result; the comment-free digest takes the raw digest where Python versions can disagree. Evidence: `mcp` pytest 4862 passed, 28 skipped on 3.13 and 3810 passed, 28 skipped on 3.9; targeted tests 210 passed on 3.12 and 3.14; pyright 0 errors; ruff clean; 1577 Python files give the same digest on 3.9, 3.12, 3.13 and 3.14.
 
 - 2026-12-23 11:40 PR #36, branch `fix/push-split`: the git hook checks the pushed commits on every branch, both gates read the committed `HEAD` graph with a disk fallback, and a push with no refs keeps the previous rule. Evidence: `mcp` pytest 4793 passed, 28 skipped, 5 deselected; stale and fresh pushes run through the shipped hooks against a bare remote on `main` and on the branch.
 - 2026-12-23 PR #35, branch `fix/graph-merge`: `kg_cli.py merge` merges two graph versions by node. Changes to different nodes merge; a node both sides changed stops the merge and is named, with nothing written. Evidence: `mcp` pytest 4751 passed, 28 skipped, 1 failed (`test_sessions` grace period, also on `main`); `test_graph_merge.py` 19 passed; pyright 0; ruff clean.
