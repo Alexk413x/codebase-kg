@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from codebase_kg import staleness, upgrade
+from codebase_kg import push_gate, staleness, upgrade
 from codebase_kg.models import Anchor, Meta, Node, Requirement
 from codebase_kg.models import RequirementLink as ModelLink
 from codebase_kg.writer import build
@@ -30,42 +30,47 @@ ZEROS = "0" * 40
 
 
 # --- advisory posture --------------------------------------------------------
+# These run against real commits: the rule reads the graph each pushed commit carries.
 def test_main_never_blocks_even_with_findings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
     # The whole point of the rewrite: findings are reported, the push proceeds.
-    repo = _repo_with_graph(tmp_path)
-    monkeypatch.setattr(g, "_git", _fake_git(repo, "A\tsrc/Brand.kt"))
-    monkeypatch.setattr(g.sys, "stdin", _Stdin("refs/heads/m aaa refs/heads/m bbb\n"))
-    assert g.main() == 0
+    first = _commit_graph(repo, ORIGINAL)
+    (repo / "src" / "ui" / "Brand.kt").write_text("class Brand {}\n", encoding="utf-8")
+    tip = _commit_all("brand")
+
+    assert _push(monkeypatch, tip, first) == 0
     assert "Brand.kt" in capsys.readouterr().err
 
 
 def test_main_is_silent_when_nothing_drifted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    repo = _repo_with_graph(tmp_path)
-    monkeypatch.setattr(g, "_git", _fake_git(repo, "M\tsrc/Known.kt"))
-    monkeypatch.setattr(g.sys, "stdin", _Stdin("refs/heads/m aaa refs/heads/m bbb\n"))
-    assert g.main() == 0
+    tip = _commit_graph(repo, ORIGINAL)
+
+    assert _push(monkeypatch, tip, tip) == 0
     assert capsys.readouterr().err == ""
 
 
 def test_repo_without_a_graph_is_not_checked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    monkeypatch.setattr(g, "_git", _fake_git(tmp_path, ""))
-    assert g.main() == 0
+    (repo / "notes.txt").write_text("x\n", encoding="utf-8")
+    tip = _commit_all("notes")
+
+    assert _push(monkeypatch, tip, ZEROS) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_unreadable_graph_stays_quiet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    (tmp_path / "knowledge").mkdir()
-    (tmp_path / "knowledge" / "code_graph.db").write_text("junk", encoding="utf-8")
-    monkeypatch.setattr(g, "_git", _fake_git(tmp_path, "A\tsrc/X.kt"))
-    monkeypatch.setattr(g.sys, "stdin", _Stdin("refs/heads/m aaa refs/heads/m bbb\n"))
-    assert g.main() == 0
+    (repo / "knowledge").mkdir()
+    (repo / "knowledge" / "code_graph.db").write_text("junk", encoding="utf-8")
+    (repo / "src" / "ui" / "Known.kt").write_text(ORIGINAL, encoding="utf-8")
+    tip = _commit_all("junk graph")
+
+    assert _push(monkeypatch, tip, ZEROS) == 0
     assert capsys.readouterr().err == ""
 
 
@@ -995,3 +1000,65 @@ def _fake_git(repo: Path, diff_output: str):
         return ""
 
     return fake_git
+
+
+# --- known-bug regressions: one rule for both gates ---------------------------
+PUSH_FORMS = [
+    ("git push", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
+    ("git push origin main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
+    ("git push origin +main:main", [("refs/heads/main", "TIP", "refs/heads/main", "BASE")]),
+    ("git push origin feature", [("refs/heads/feature", "TIP", "refs/heads/feature", ZEROS)]),
+    ("git push origin HEAD:refs/heads/release", [("refs/heads/main", "TIP", "refs/heads/release", ZEROS)]),
+    (
+        "git push --all origin",
+        [("refs/heads/feature", "TIP", "refs/heads/feature", ZEROS), ("refs/heads/main", "TIP", "refs/heads/main", "BASE")],
+    ),
+]
+
+
+@pytest.mark.parametrize(("command", "refs"), PUSH_FORMS)
+def test_both_gates_give_one_answer_for_a_stale_push(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    command: str, refs: list[tuple[str, str, str, str]],
+) -> None:
+    base = _commit_graph(repo, ORIGINAL)
+    tip = _commit_source(repo, EDITED)
+    _run_git("branch", "feature", tip)
+    stdin = {"TIP": tip, "BASE": base}
+    lines = "".join(f"{lr} {stdin[lo]} {rr} {stdin.get(rs, rs)}\n" for lr, lo, rr, rs in refs)
+    monkeypatch.setattr(g.sys, "stdin", _Stdin(lines))
+    hook_blocks = g.main() == 1
+    capsys.readouterr()
+
+    gate_out = push_gate.call({"tool_name": "Bash", "command": command, "cwd": str(repo)})
+    gate_denies = '"permissionDecision": "deny"' in gate_out["content"][0]["text"]
+
+    assert hook_blocks == gate_denies, command
+
+
+@pytest.mark.parametrize("ack", ["\u00b2", "\u0662"])
+def test_a_non_ascii_digit_ack_does_not_open_the_git_hook(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, ack: str
+) -> None:
+    first = _commit_graph(repo, ORIGINAL)
+    tip = _commit_source(repo, EDITED)
+    monkeypatch.setenv("KG_STALE_ACK", ack)
+
+    assert _push(monkeypatch, tip, first) == 1
+
+
+def test_a_refreshed_graph_that_is_not_committed_does_not_clear_the_push(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    first = _commit_graph(repo, ORIGINAL)
+    tip = _commit_source(repo, EDITED)
+    _sql(repo / "knowledge" / "code_graph.db", "UPDATE source SET sha = sha")
+    build(
+        repo / "knowledge" / "code_graph.db",
+        Meta(codebase="x", root="src", generated="2026-07-30"),
+        [Node(id="known", kind="K", anchors=[Anchor("ui/Known.kt", "Known")])],
+        source_root=repo / "src",
+    )
+
+    assert _push(monkeypatch, tip, first) == 1
+    assert "PUSH BLOCKED" in capsys.readouterr().err

@@ -402,6 +402,7 @@ def test_an_unreadable_graph_allows_the_push(
 ) -> None:
     repo = _make_repo(tmp_path, drift=(KNOWN,))
     (repo / "knowledge" / "code_graph.db").write_text("junk", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "junk graph")
     payload = {"tool_name": "Bash", "tool_input": {"command": "git push"}, "cwd": str(repo)}
     _run_main(monkeypatch, json.dumps(payload))
     assert capsys.readouterr().out == ""
@@ -558,3 +559,64 @@ def test_a_hidden_push_is_denied_end_to_end(tmp_path: Path, capsys: pytest.Captu
     out = _call("git commit -m fix#12 --allow-empty && timeout 60 git push", repo, capsys)
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert _call("git push --dry-run", repo, capsys) == ""
+
+
+# --- known-bug regressions: command reader -----------------------------------
+def test_a_cd_inside_a_subshell_does_not_move_later_pushes(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes("(cd sub && true); git push origin main", tmp_path)
+    assert push.cwd == tmp_path
+
+
+def test_a_push_inside_a_double_quoted_substitution_is_found(tmp_path: Path) -> None:
+    assert len(gate.find_pushes('echo "$(git push origin main)"', tmp_path)) == 1
+
+
+def test_a_shift_in_arithmetic_does_not_hide_a_later_push(tmp_path: Path) -> None:
+    assert len(gate.find_pushes("x=$((1 << n))\ngit push origin main", tmp_path)) == 1
+
+
+def test_a_redirected_delete_is_still_a_delete(tmp_path: Path) -> None:
+    (push,) = gate.find_pushes("git push origin :feature > /dev/null 2>&1", tmp_path)
+    assert push.deletes_only is True
+
+
+# --- known-bug regressions: gate behaviour ------------------------------------
+def test_a_refreshed_graph_left_uncommitted_still_denies_the_push(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    (repo / "knowledge" / "code_graph.db").unlink()
+    build(
+        repo / "knowledge" / "code_graph.db",
+        Meta(codebase="x", root="src", generated="2026-07-30"),
+        [
+            Node(id="known", kind="K", anchors=[Anchor(KNOWN, "Known")]),
+            Node(id="ranker", kind="K", anchors=[Anchor(RANKER, "Ranker")]),
+        ],
+        source_root=repo / "src",
+    )
+    out = json.loads(_call("git push origin main", repo, capsys))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_a_redirected_delete_is_allowed_on_a_stale_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    assert _call("git push origin :feature > out.log", repo, capsys) == ""
+
+
+def test_a_push_of_a_clean_commit_is_not_blocked_by_a_stale_head(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    _git(repo, "branch", "clean", "HEAD~1")
+    assert _call("git push origin clean", repo, capsys) == ""
+
+
+def test_a_command_that_also_commits_says_the_commit_does_not_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = _make_repo(tmp_path, drift=(KNOWN,))
+    out = json.loads(_call("git commit -q --allow-empty -m refresh && git push origin main", repo, capsys))
+    assert "does not count" in out["hookSpecificOutput"]["permissionDecisionReason"]

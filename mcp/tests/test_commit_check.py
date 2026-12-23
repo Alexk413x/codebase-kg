@@ -690,3 +690,7 @@ def test_loading_the_checker_writes_no_bytecode_into_the_plugin(
 
     assert (sorted(p.name for p in cache.iterdir()) if cache.is_dir() else None) == before
     assert commit_check._load_checker().GIT_CWD is None
+
+
+def test_a_commit_on_the_second_line_of_a_command_is_found(tmp_path: Path) -> None:
+    assert commit_check.commit_dirs("git add -A\ngit commit -m x", tmp_path) == [tmp_path]

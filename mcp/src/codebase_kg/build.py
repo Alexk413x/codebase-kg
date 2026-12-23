@@ -17,7 +17,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import cli, codec, writer
+from . import cli, codec, export, writer
 from .coverage import resolve_source_base
 
 DEFAULT_OUT = Path("knowledge") / "code_graph.db"
@@ -102,6 +102,13 @@ def main(argv: list[str] | None = None) -> int:
 
     meta, nodes = decoded.meta, decoded.nodes
     target = Path(args.out) if args.out else DEFAULT_OUT
+    if decoded.exported_from and target.is_file() and export.graph_digest(target) != decoded.exported_from:
+        sys.stderr.write(
+            f"[codebase-kg] refused to build: {target} is not the graph this export was made from.\n"
+            "[codebase-kg] It changed after the export, or cannot be read. Nothing was written.\n"
+            "[codebase-kg] Export again, apply the change again, and build again.\n"
+        )
+        return 1
     # Resolved from the *output* location rather than the CWD, so building into
     # another repo's knowledge/ still hashes that repo's source and not this one.
     base: Path | None = None

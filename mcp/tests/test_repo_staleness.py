@@ -230,6 +230,11 @@ def hook_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("KG_STALE_ACK", raising=False)
     monkeypatch.delenv("SKIP_KG", raising=False)
     monkeypatch.setattr(g.sys, "stdin", _Stdin(REFS))
+    # The graph a pushed commit carries, served from the working tree: the git read of
+    # the commit itself is covered against a real repository in test_pre_push.py.
+    monkeypatch.setattr(
+        g, "graph_blob", lambda _rev, rel: (tmp_path / rel).read_bytes() if (tmp_path / rel).is_file() else None
+    )
     _repo(tmp_path)
     return tmp_path
 
@@ -382,39 +387,6 @@ def test_a_rebaseline_upsert_releases_the_block(
     capsys.readouterr()
     assert g.main() == 0
     assert "PUSH BLOCKED" not in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    ("refs", "expected"),
-    [
-        ([("refs/heads/feat", "aaa", "refs/heads/feat", "bbb")], False),
-        ([("refs/heads/feat", "aaa", "refs/heads/main", "bbb")], True),
-        ([("refs/heads/feat", "aaa", "refs/heads/master", "bbb")], True),
-        (
-            [
-                ("refs/heads/feat", "aaa", "refs/heads/feat", "bbb"),
-                ("refs/heads/main", "ccc", "refs/heads/main", "ddd"),
-            ],
-            True,
-        ),
-        ([("(delete)", "0" * 40, "refs/heads/main", "bbb")], False),
-    ],
-)
-def test_only_a_push_that_targets_main_or_master_can_block(
-    refs: list[tuple[str, str, str, str]], expected: bool
-) -> None:
-    assert g.blocks_on(refs) is expected
-
-
-@pytest.mark.parametrize(
-    ("head", "expected"),
-    [("refs/heads/feat\n", False), ("refs/heads/main\n", True), ("", True)],
-)
-def test_a_manual_run_decides_by_the_checked_out_branch(
-    head: str, expected: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(g, "_git", lambda *_args: head)
-    assert g.blocks_on([]) is expected
 
 
 def test_skip_kg_silences_the_push_check(

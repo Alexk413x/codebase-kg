@@ -88,12 +88,20 @@ def _program(token: str) -> str:
 
 
 def _tokens(command: str) -> list[str]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars="".join(sorted(_SEPARATORS)))
+    # A newline ends a command as `;` does. It is lexed as punctuation, so it
+    # cannot join two words, and every separator token is then only `;`, `&`, `|`
+    # or `(`/`)`, which `_scan` reads.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="".join(sorted(_SEPARATORS)) + "\n")
     lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"
     lexer.commenters = ""
     # Backslashes stay literal, so a Windows path keeps its separators.
     lexer.escape = ""
-    return list(lexer)
+    return [
+        "".join(ch if ch in _SEPARATORS else ";" for ch in token)
+        if token and set(token) <= _SEPARATORS | {"\n"} else token
+        for token in lexer
+    ]
 
 
 def _git_commit(args: list[str], cwd: Path) -> Path | None:

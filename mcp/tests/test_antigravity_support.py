@@ -97,7 +97,7 @@ def test_a_stale_push_is_denied_with_the_stale_files(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(agy.push, "_repo_root", lambda _cwd: repo)
-    monkeypatch.setattr(agy.push, "stale_files", lambda _repo: (["src/Known.py"], "knowledge/code_graph.db"))
+    monkeypatch.setattr(agy.push, "stale_files", lambda _repo, _revs: (["src/Known.py"], "knowledge/code_graph.db"))
     result = run(shell(repo, "git push"), capsys)
     assert result["decision"] == "deny"
     assert "Known.py" in result["reason"]
@@ -107,7 +107,7 @@ def test_a_push_passes_when_nothing_is_stale(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(agy.push, "_repo_root", lambda _cwd: repo)
-    monkeypatch.setattr(agy.push, "stale_files", lambda _repo: ([], "knowledge/code_graph.db"))
+    monkeypatch.setattr(agy.push, "stale_files", lambda _repo, _revs: ([], "knowledge/code_graph.db"))
     assert run(shell(repo, "git push"), capsys) == {}
 
 

@@ -57,8 +57,8 @@ itself got 113 stale files where the truth was 47.
 
 ## The one thing that blocks
 
-The gate applies to a push that targets `main` or `master`. On a push to any other branch, the
-hook reports the same stale files as a warning and exits 0.
+The gate applies to every push, on every branch. It reads the graph from each commit being pushed,
+not from the working tree, so a refreshed graph counts only once it is committed.
 
 `pre-push` exits non-zero when any **mapped file is stale**: its contents no longer match the digest
 recorded when the graph was built. The gate covers every stale file, including the files this push

@@ -250,14 +250,22 @@ def strip_heredocs(command: str) -> str:
     i = 0
     while i < len(lines):
         kept.append(lines[i])
-        match = _HEREDOC.search(lines[i])
+        delim = _heredoc_delimiter(lines[i])
         i += 1
-        if match:
-            delim = match.group(2)
+        if delim is not None:
             while i < len(lines) and lines[i].strip() != delim:
                 i += 1
             i += 1  # the closing delimiter is not a command either
     return "\n".join(kept)
+
+
+def _heredoc_delimiter(line: str) -> str | None:
+    """The delimiter of the first heredoc on `line`, or None. A `<<` inside `$(( ))` or `(( ))` is a shift."""
+    for match in _HEREDOC.finditer(line):
+        before = line[: match.start()]
+        if before.count("((") <= before.count("))"):
+            return match.group(2)
+    return None
 
 
 def find_graph(proj: Path, cfg: dict[str, object]) -> Path | None:
@@ -410,19 +418,10 @@ _WILDCARDS = re.compile(r"[*?]")
 
 
 def parse_patterns(raw: str | None) -> list[str]:
-    """A stored meta value back into a pattern list.
-
-    Newline-separated is the storage form; commas are accepted too because that
-    is what someone writes by hand the first time.
-    """
+    """A stored meta value back into a pattern list: one glob per line (SCHEMA.md §3)."""
     if not raw:
         return []
-    out: list[str] = []
-    for line in raw.replace(",", "\n").splitlines():
-        item = line.strip()
-        if item and not item.startswith("#"):
-            out.append(item)
-    return out
+    return [line.strip() for line in raw.splitlines() if line.strip()]
 # --- end verbatim copy --------------------------------------------------------
 
 

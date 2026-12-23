@@ -2,6 +2,30 @@
 
 All notable changes to the `codebase-kg` plugin.
 
+## Unreleased
+
+### Changed
+
+- The push check blocks a stale push on every branch, not only `main` and `master`. It reads the graph
+  from each commit being pushed, so a refreshed graph that is not committed does not clear the push.
+  The git hook and the agent gate share one rule, and the gate's answer for each push form matches the hook's.
+- `git push` with `--all`, `--tags`, `--mirror`, `src:dst` or `+src` is checked against the commits it
+  publishes, not against `HEAD`.
+- A command that refreshes and commits the graph and then pushes is still denied, and the deny says the
+  commit in that command does not count.
+- A stored `covers` or `exempt` pattern is one glob per line. Commas and a leading `#` are part of the glob.
+
+### Fixed
+
+- A `KG_STALE_ACK` of a non-ASCII digit no longer opens the pre-push check.
+- A commit on the second line of a command is found by the commit check.
+- A `cd` inside `( )` no longer moves the folder of later pushes in the command.
+- A push inside a double-quoted `$( )` is found by the push gate.
+- A `<<` shift inside `$(( ))` no longer hides the commands after it.
+- A redirected delete, such as `git push origin :branch > log`, counts as a delete.
+- A build from an export refuses when the graph file changed after the export was read, instead of
+  overwriting that change.
+
 ## [0.19.4] — 2026-12-18 — An exited server is reported as gone on macOS
 
 ### Changed

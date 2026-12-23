@@ -66,6 +66,7 @@ _CMD_FLAG = re.compile(r"^/[ck]$", re.IGNORECASE)
 _GIT_OPTS_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 _PUSH_OPTS_WITH_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _MAX_DEPTH = 3
+_OPEN, _CLOSE = "\x00(", "\x00)"  # markers for a subshell's start and end, never a shell word
 _PS_ENV = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", re.IGNORECASE)
 _PS_CD = re.compile(r"(?<![\w-])(?:Set-Location|Push-Location|sl|pushd)(?![\w-])", re.IGNORECASE)
 _PS_CONTINUATION = re.compile(r"`\r?\n")
@@ -78,6 +79,7 @@ class Push(NamedTuple):
     cwd: Path
     env: dict[str, str]
     deletes_only: bool = False
+    args: tuple[str, ...] = ()  # what follows `git push`
 
 
 def _program(token: str) -> str:
@@ -148,6 +150,10 @@ def _prepare(command: str) -> str:
 def _segments(command: str) -> list[list[str]]:
     """Split a shell command into simple commands at `&&`, `||`, `;`, `|`, `&`.
 
+    A `(` opens a subshell and a `)` closes it. Both come back as marker
+    segments, so the caller can end a `cd` or an `export` at the bracket. A
+    redirection's target is a file, not an argument, and is dropped with its
+    operator, and so is the file-descriptor number written just before it.
     Heredoc bodies are data and are dropped first. Raises `ValueError` on
     unbalanced quotes; the caller treats that as no push.
     """
@@ -156,15 +162,84 @@ def _segments(command: str) -> list[list[str]]:
     lex.whitespace_split = True
     lex.commenters = ""
     segments: list[list[str]] = [[]]
+    skip_target = False
     for token in lex:
-        chars = set(token)
-        if chars <= _SEPARATOR_CHARS:
-            segments.append([])
-        elif chars & _REDIRECT_CHARS and chars <= _SEPARATOR_CHARS | _REDIRECT_CHARS:
+        if skip_target:
+            skip_target = False
             continue
+        chars = set(token)
+        if chars and chars <= _SEPARATOR_CHARS | _REDIRECT_CHARS and chars & _REDIRECT_CHARS:
+            if segments[-1] and segments[-1][-1].isdigit():
+                segments[-1].pop()
+            if chars & _SEPARATOR_CHARS:
+                segments.append([])
+            skip_target = True
+            continue
+        if chars and chars <= _SEPARATOR_CHARS:
+            for ch in token:
+                if ch == "(":
+                    segments.append([_OPEN])
+                    segments.append([])
+                elif ch == ")":
+                    segments.append([_CLOSE])
+                    segments.append([])
+                else:
+                    segments.append([])
         else:
             segments[-1].append(token)
     return [s for s in segments if s]
+
+
+def _quoted_substitutions(command: str) -> list[str]:
+    """The text of each `$( )` and backtick substitution inside double quotes.
+
+    The lexer keeps a double-quoted word whole, so a push in one is invisible to
+    `_segments`. Never raises: a broken quote simply ends the scan.
+    """
+    found: list[str] = []
+    quote, i, n = "", 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif c == "\\":
+            i += 2
+            continue
+        elif quote == "":
+            if c in "'\"":
+                quote = c
+        elif c == '"':
+            quote = ""
+        elif c == "$" and command.startswith("$(", i):
+            end = _close_paren(command, i + 1)
+            if end is None:
+                break
+            found.append(command[i + 2 : end])
+            i = end + 1
+            continue
+        elif c == "`":
+            end = command.find("`", i + 1)
+            if end < 0:
+                break
+            found.append(command[i + 1 : end])
+            i = end + 1
+            continue
+        i += 1
+    return found
+
+
+def _close_paren(command: str, start: int) -> int | None:
+    """The index of the `)` that closes the `(` at `start`, or None."""
+    depth = 0
+    for i in range(start, len(command)):
+        if command[i] == "(":
+            depth += 1
+        elif command[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
 
 
 def _deletes_only(args: list[str]) -> bool:
@@ -208,9 +283,9 @@ def _pushes_nothing(args: list[str]) -> bool:
     return False
 
 
-def _git_push(args: list[str], cwd: Path) -> tuple[Path, bool] | None:
-    """The directory `git <args>` pushes from and whether it only deletes refs,
-    or None when it is not a push.
+def _git_push(args: list[str], cwd: Path) -> tuple[Path, bool, list[str]] | None:
+    """The directory `git <args>` pushes from, whether it only deletes refs, and the
+    arguments after `push`, or None when it is not a push.
 
     `args` starts after `git`. Global options come first: `-C <dir>` moves the
     working directory, `-c <k=v>` and the `--git-dir` family take a value, and
@@ -229,10 +304,10 @@ def _git_push(args: list[str], cwd: Path) -> tuple[Path, bool] | None:
         else:
             rest = args[i + 1 :]
             if token == "subtree" and rest[:1] == ["push"]:
-                return cwd, False
+                return cwd, False, []
             if token != "push" or _pushes_nothing(rest):
                 return None
-            return cwd, _deletes_only(rest)
+            return cwd, _deletes_only(rest), rest
     return None
 
 
@@ -268,7 +343,15 @@ def find_pushes(
     """
     pushes: list[Push] = []
     exported = dict(env or {})
+    scopes: list[tuple[Path, dict[str, str]]] = []
     for seg in _segments(command):
+        if seg == [_OPEN]:
+            scopes.append((cwd, dict(exported)))
+            continue
+        if seg == [_CLOSE]:
+            if scopes:
+                cwd, exported = scopes.pop()
+            continue
         i, prefix, wrapper, positionals = 0, {}, "", 0
         while i < len(seg):
             token = seg[i]
@@ -301,11 +384,14 @@ def find_pushes(
         elif prog == "git":
             push = _git_push(rest, cwd)
             if push is not None:
-                pushes.append(Push(push[0], {**exported, **prefix}, push[1]))
+                pushes.append(Push(push[0], {**exported, **prefix}, push[1], tuple(push[2])))
         elif depth < _MAX_DEPTH:
             inner = _inner_command(prog, rest)
             if inner is not None:
                 pushes += find_pushes(inner, cwd, {**exported, **prefix}, depth + 1)
+    if depth < _MAX_DEPTH:
+        for inner in _quoted_substitutions(strip_heredocs(command)):
+            pushes += find_pushes(inner, cwd, exported, depth + 1)
     return pushes
 
 
@@ -331,25 +417,74 @@ def _load_checker():
     return kg_pre_push
 
 
-def stale_files(repo: Path) -> tuple[list[str], str] | None:
-    """Repo-relative stale mapped files and the graph path, or None.
+def _git_out(cwd: Path, *args: str) -> str:
+    """Stdout of `git <args>` run in `cwd`, stripped; empty when git fails."""
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False,
+        )
+    except OSError:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    None means nothing to gate: no graph, or an unreadable one. The comparison is
-    the pre-push hook's, against `HEAD`. The checker reads git from the working
-    directory, so this moves there first.
+
+def _positionals(args: tuple[str, ...]) -> list[str]:
+    """The non-option words after `git push`, the remote first."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] in _PUSH_OPTS_WITH_VALUE:
+            i += 1
+        elif not args[i].startswith("-"):
+            out.append(args[i])
+        i += 1
+    return out
+
+
+def push_revs(push: Push) -> list[str]:
+    """The commits `git push` publishes, each as git resolves the name in its folder.
+
+    `--all`, `--branches` and `--mirror` name every branch. `--tags` and `--mirror`
+    name every tag's commit. A refspec `src:dst` or `+src` names `src`. A deleted
+    ref names nothing. With no refspec git pushes `HEAD`, and so does a refspec
+    that does not resolve, so a name git cannot read is checked rather than skipped.
+    """
+    flags = {a for a in push.args if a.startswith("-")}
+    revs: list[str] = []
+    if flags & {"--all", "--branches", "--mirror"}:
+        revs += _git_out(push.cwd, "for-each-ref", "--format=%(objectname)", "refs/heads").split()
+    if flags & {"--tags", "--mirror"}:
+        for line in _git_out(push.cwd, "for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags").splitlines():
+            parts = line.split()
+            if parts:
+                revs.append(parts[-1] if len(parts) > 1 else parts[0])
+    specs = _positionals(push.args)[1:]
+    for spec in specs:
+        src = spec.lstrip("+").split(":", 1)[0]
+        if not src:
+            continue
+        sha = _git_out(push.cwd, "rev-parse", "--verify", "--quiet", f"{src}^{{commit}}")
+        if sha:
+            revs.append(sha)
+    if not revs and not any(s.lstrip("+").split(":", 1)[0] == "" for s in specs):
+        revs.append(_git_out(push.cwd, "rev-parse", "HEAD"))
+    return list(dict.fromkeys(r for r in revs if r))
+
+
+def stale_files(repo: Path, revs: list[str]) -> tuple[list[str], str] | None:
+    """Repo-relative stale mapped files for `revs` and the graph path, or None.
+
+    The rule is the pre-push hook's (`stale_for_tips`), so both gates answer
+    alike. None means nothing to gate: no pushed commit has a readable graph.
     """
     checker = _load_checker()
-    os.chdir(repo)
-    cfg = checker.load_config(repo)
-    graph_rel = checker.find_graph_rel(repo, cfg)
-    if graph_rel is None:
-        return None
-    graph = checker.read_graph(repo / graph_rel)
-    if graph is None:
-        return None
-    root = checker.norm_root(cfg.get("root") or graph.root)
-    split = checker.repo_staleness(graph, root, ["HEAD"])
-    return [checker._root_to_rel(p, root) for p in split.stale], graph_rel
+    checker.GIT_CWD = str(repo)
+    try:
+        verdict = checker.stale_for_tips(repo, revs)
+    finally:
+        checker.GIT_CWD = None
+    return None if verdict is None else (verdict.stale, verdict.graph_rel)
 
 
 def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
@@ -365,9 +500,17 @@ def allowed_by_env(push_env: dict[str, str], count: int) -> bool:
     return False
 
 
-def deny_reason(stale: list[str], graph_rel: str) -> str:
+def deny_reason(stale: list[str], graph_rel: str, commits: bool = False) -> str:
+    """What the agent is told. `commits` is True when the same command also commits: the gate
+    reads the commits as they are before the command runs, so the commit in it does not count."""
     shown = "\n".join(f"  ~ {p}" for p in stale[:LIST_CAP])
     more = f"\n  ... and {len(stale) - LIST_CAP} more" if len(stale) > LIST_CAP else ""
+    same_command = (
+        "This command also commits. The gate read the commits before the command ran, so that "
+        "commit does not count. Run the refresh and the commit in one command, then the push in a "
+        "later command.\n"
+        if commits else ""
+    )
     return (
         f"codebase-kg: push blocked. {len(stale)} mapped file(s) no longer match "
         f"{graph_rel}:\n{shown}{more}\n\n"
@@ -375,6 +518,7 @@ def deny_reason(stale: list[str], graph_rel: str) -> str:
         "1. Run /codebase-kg:refresh.\n"
         f"2. Commit {graph_rel}.\n"
         "3. Run git push again.\n\n"
+        f"{same_command}"
         f"To accept this drift on purpose, prefix the push: KG_STALE_ACK={len(stale)} git push ... "
         "--no-verify does not skip this check."
     )
@@ -396,22 +540,24 @@ def _run(data: dict[str, object]) -> None:
         pushes = find_pushes(powershell_to_shell(command) if tool == "PowerShell" else command, base)
     except ValueError:
         return
-    checked: dict[Path, tuple[list[str], str] | None] = {}
+    commits = re.search(r"\bcommit\b", command) is not None
+    checked: dict[tuple[Path, tuple[str, ...]], tuple[list[str], str] | None] = {}
     for push in pushes:
         if push.deletes_only or skip_kg(push.env):
             continue
         repo = _repo_root(push.cwd)
         if repo is None:
             continue
-        if repo not in checked:
-            checked[repo] = stale_files(repo)
-        result = checked[repo]
+        revs = tuple(push_revs(push))
+        if (repo, revs) not in checked:
+            checked[(repo, revs)] = stale_files(repo, list(revs))
+        result = checked[(repo, revs)]
         if result is None or not result[0]:
             continue
         stale, graph_rel = result
         if allowed_by_env(push.env, len(stale)):
             continue
-        emit_deny(deny_reason(stale, graph_rel))
+        emit_deny(deny_reason(stale, graph_rel, commits))
         return
 
 

@@ -157,7 +157,7 @@ def test_native_push_denial_is_translated(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(copilot.push, "_repo_root", lambda _cwd: repo)
-    monkeypatch.setattr(copilot.push, "stale_files", lambda _repo: (["src/Known.py"], "knowledge/code_graph.db"))
+    monkeypatch.setattr(copilot.push, "stale_files", lambda _repo, _revs: (["src/Known.py"], "knowledge/code_graph.db"))
     result = run("pre", payload(repo, "powershell", {"command": "git push"}), capsys)
     assert result["permissionDecision"] == "deny"
     assert "Known.py" in result["permissionDecisionReason"]
