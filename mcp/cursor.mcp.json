@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codebase-kg": {
+      "command": "${CURSOR_PLUGIN_ROOT}/mcp/launch/kg-shim",
+      "args": []
+    }
+  }
+}

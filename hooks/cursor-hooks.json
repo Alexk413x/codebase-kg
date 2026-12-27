@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "py -3 -I -S ./hooks/kg_cursor.py session || python3 -I -S ./hooks/kg_cursor.py session || python -I -S ./hooks/kg_cursor.py session || exit 0",
+        "timeout": 20
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "py -3 -I -S ./hooks/kg_cursor.py pre || python3 -I -S ./hooks/kg_cursor.py pre || python -I -S ./hooks/kg_cursor.py pre || exit 0",
+        "timeout": 25,
+        "matcher": "Shell|Grep|Glob|MCP:.*"
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "py -3 -I -S ./hooks/kg_cursor.py post || python3 -I -S ./hooks/kg_cursor.py post || python -I -S ./hooks/kg_cursor.py post || exit 0",
+        "timeout": 25,
+        "matcher": "Shell"
+      }
+    ]
+  }
+}
