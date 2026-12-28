@@ -1,0 +1,9 @@
+#!/bin/sh
+# Agent Plugins 1.1 runs a hook as one executable, with no shell, so this wrapper
+# picks a working Python the way mcp/launch/kg-shim does and always exits 0:
+# a failed portable hook contributes nothing, and a missing Python must not either.
+hook="$(dirname "$0")/kg_agent_plugins.py"
+for candidate in "py -3" python3 python; do
+  if $candidate -c "" </dev/null >/dev/null 2>&1; then $candidate -I -S "$hook" "$@"; exit 0; fi
+done
+exit 0

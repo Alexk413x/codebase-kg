@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "codebase-kg",
+  "version": "0.19.4",
+  "description": "Builds, maintains, and serves a per-repo code graph \u2014 a committed SQLite map of any codebase (nodes = components, symbol anchors = where they live, edges = relationships) so an agent can orient and find code without re-deriving the map every session. Constant-time load and indexed full-text search at any size; dangling edges and inconsistent data are impossible to write, not merely reported. Language-agnostic. Cross-codebase parity linking tracks feature gaps between paired repos (e.g. an iOS app and its Android port). A search gate points the agent at the graph before it greps; the commit check advises, and the push check blocks only on stale mapped files.",
+  "author": {
+    "name": "Alexk413x",
+    "email": "alexk413x@gmail.com"
+  },
+  "homepage": "https://github.com/Alexk413x/codebase-kg",
+  "repository": "https://github.com/Alexk413x/codebase-kg",
+  "license": "LicenseRef-No-Resale-1.0",
+  "keywords": [
+    "knowledge-graph",
+    "codebase",
+    "code-map",
+    "code-index",
+    "orientation",
+    "parity",
+    "cross-codebase",
+    "mcp",
+    "language-agnostic"
+  ]
+}

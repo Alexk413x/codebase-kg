@@ -209,7 +209,7 @@ def test_the_version_agrees_in_all_seven_places() -> None:
 
     versions = {
         name: json.loads((ROOT / name).read_text(encoding="utf-8"))["version"]
-        for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json", ".cursor-plugin/plugin.json")
+        for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json", "plugin.json")
     }
     versions["mcp/pyproject.toml"] = first(r'(?m)^version = "([^"]+)"$', "mcp/pyproject.toml")
     versions["mcp/uv.lock"] = first(r'name = "codebase-kg"\nversion = "([^"]+)"', "mcp/uv.lock")

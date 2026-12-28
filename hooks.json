@@ -1,22 +1,19 @@
 {
-  "codebase-kg": {
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+  "hooks": {
     "SessionStart": [
       {
-        "type": "command",
-        "command": "py -3 -I -S ./hooks/kg_antigravity.py || python3 -I -S ./hooks/kg_antigravity.py || python -I -S ./hooks/kg_antigravity.py || exit 0",
-        "timeout": 10
+        "command": "./hooks/kg-agent-plugins"
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|call_mcp_tool",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "py -3 -I -S ./hooks/kg_antigravity.py || python3 -I -S ./hooks/kg_antigravity.py || python -I -S ./hooks/kg_antigravity.py || exit 0",
-            "timeout": 20
-          }
-        ]
+        "command": "./hooks/kg-agent-plugins"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "command": "./hooks/kg-agent-plugins"
       }
     ]
   }
