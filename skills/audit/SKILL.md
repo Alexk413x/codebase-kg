@@ -26,6 +26,8 @@ allowed-tools:
 
 # audit — source-vs-graph accuracy sweep (advisory)
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 Verify that an existing `knowledge/code_graph.db` still tells the truth about the code. This is the
 **deep, read-only** check — it reads source and compares it to every node's claims. It **reports**;
 it does not edit (hand fixes to `refresh`). Advisory, never blocking.

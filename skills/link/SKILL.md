@@ -28,6 +28,8 @@ allowed-tools:
 
 # link — cross-codebase parity (counterpart linking)
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 Connect two repos' graphs so feature parity is **queryable**. Parity is expressed by **direct node
 cross-linking** (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md` §9) — no separate parity file. Each node gains, where applicable:
 `parity` (matched / divergent / `<codebase>-only`), `counterpart` (a link to the peer node), and

@@ -201,7 +201,7 @@ def test_the_shipped_default_is_a_pinned_remote_not_a_local_path() -> None:
     assert "uvx --quiet --from" in src
 
 
-def test_the_version_agrees_in_all_six_places() -> None:
+def test_the_version_agrees_in_all_seven_places() -> None:
     def first(pattern: str, path: str) -> str:
         found = re.search(pattern, (ROOT / path).read_text(encoding="utf-8"))
         assert found is not None, path
@@ -209,7 +209,7 @@ def test_the_version_agrees_in_all_six_places() -> None:
 
     versions = {
         name: json.loads((ROOT / name).read_text(encoding="utf-8"))["version"]
-        for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json")
+        for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json", ".cursor-plugin/plugin.json")
     }
     versions["mcp/pyproject.toml"] = first(r'(?m)^version = "([^"]+)"$', "mcp/pyproject.toml")
     versions["mcp/uv.lock"] = first(r'name = "codebase-kg"\nversion = "([^"]+)"', "mcp/uv.lock")

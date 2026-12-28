@@ -15,6 +15,8 @@ allowed-tools:
 
 # build — bootstrap a code graph from source
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 Read a repo's source tree and emit a committed `knowledge/code_graph.db` that conforms to the
 **schema** (`${CLAUDE_PLUGIN_ROOT}/SCHEMA.md`). The graph is **source-derived** (every claim traces to
 code), **symbol-anchored** (`path#Symbol`, never line numbers), and **point-don't-copy** (reference

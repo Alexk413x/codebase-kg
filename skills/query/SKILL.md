@@ -34,6 +34,8 @@ allowed-tools:
 
 # query — find code through the graph, confirm it in the source
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 The graph is a committed map of this codebase. Use it to answer **where** something lives, then read
 the anchored files to answer **what it does now**. That split is the whole contract:
 
