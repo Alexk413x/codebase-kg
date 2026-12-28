@@ -13,6 +13,8 @@
 
 ## Done
 
+- 2026-12-27 19:37 PST, feat/cursor-plugin: added the root Agent Plugins 1.1 plugin.json, mcp.json, and hooks.json, moved the Antigravity hooks file to hooks/antigravity-hooks.json, and removed .antigravity-plugin/. Evidence: pytest 4893 passed, 28 skipped, 5 deselected; ruff clean; pyright 0 errors; grok plugin validate ., claude plugin validate --strict ., and agy plugin validate . passed.
+
 - 2026-12-27 17:24 PST, feat/cursor-plugin: added the host-neutral plugin-root fallback to audit, build, link, query, refresh, and validate. Evidence: pytest 4875 passed, 28 skipped, 5 deselected; focused plugin surface, cursor support, and install-sh tests 91 passed; ruff clean; claude plugin validate --strict . passed.
 
 - 2026-12-27 15:34 PST, feat/cursor-plugin: added Cursor manifest, stdio MCP config, and command-hook adapter on the local search, push, and commit gates. Evidence: pytest 4875 passed, 28 skipped, 5 deselected; test_cursor_support.py 13 passed, including on Python 3.9; ruff clean; pyright 0 errors; claude plugin validate --strict . passed.

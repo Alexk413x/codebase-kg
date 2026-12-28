@@ -210,7 +210,7 @@ def test_the_script_runs_under_isolated_python_with_a_real_payload(repo: Path):
 
 
 def _hooks() -> dict[str, Any]:
-    return json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+    return json.loads((ROOT / "hooks" / "antigravity-hooks.json").read_text(encoding="utf-8"))
 
 
 def _handlers(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -253,11 +253,18 @@ def test_every_command_tries_each_interpreter_and_then_allows():
     assert (ROOT / "hooks" / "kg_antigravity.py").is_file()
 
 
-def test_the_manifest_is_native_and_the_release_keeps_both_files():
-    manifest = json.loads((ROOT / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["name"] == "codebase-kg"
-    assert "hooks" not in manifest, "agy reads hooks.json at the plugin root and ignores a manifest path"
+def test_antigravity_uses_the_root_1_1_manifest_and_the_release_keeps_it():
+    """agy prefers .antigravity-plugin/plugin.json over root plugin.json, so that folder
+    must stay absent for the Agent Plugins 1.1 manifest, MCP config, and hooks to load."""
+    assert not (ROOT / ".antigravity-plugin").exists()
+    plugin = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin["name"] == "codebase-kg"
+    assert plugin["$schema"] == "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+    mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
+    assert mcp["$schema"] == "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+    hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+    assert hooks["$schema"] == "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     removal = next(line for line in release.splitlines() if "git rm " in line).split()
-    assert ".antigravity-plugin" not in removal
-    assert "hooks.json" not in removal
+    for kept in ("plugin.json", "mcp.json", "hooks.json"):
+        assert kept not in removal
