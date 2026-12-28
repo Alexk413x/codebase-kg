@@ -8,6 +8,8 @@ allowed-tools:
 
 # validate — deterministic drift check (advisory)
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 Run the codebase-kg validator over a repo's `knowledge/code_graph.db` and report. This is the
 **cheap, deterministic** drift pre-check; `audit` is the deeper source-vs-claim sweep.
 **This skill is advisory — it never blocks a commit, a build, or a tool call.** (The plugin's search

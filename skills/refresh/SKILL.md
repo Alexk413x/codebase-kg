@@ -58,6 +58,8 @@ allowed-tools:
 
 # refresh — re-derive the graph against current source
 
+When `CLAUDE_PLUGIN_ROOT` is empty, as it is in Codex, the plugin root is the folder two levels above this `SKILL.md`.
+
 Update `knowledge/code_graph.db` so it mirrors the code as it is **now**. Every refresh updates
 *all* affected **nodes** — add new, edit changed, remove deleted — plus edges.
 

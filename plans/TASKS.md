@@ -3,6 +3,7 @@
 ## In progress
 
 
+
 ## Planned
 
 - Gate docs, remaining drift (own PR): `hooks/README.md` says `SKIP_KG=1` silences the push gate and omits Antigravity under the ways through; `git-hooks/README.md` does not say Claude Code asks or denies; the `push_gate.py` docstring says the hook runs only on git commands. Check: each statement matches `hooks.json` and the gate.
@@ -11,6 +12,8 @@
 - Push gate, command reader (branch `fix/known-bugs`, PR #33): a `(cd X && …)` subshell scope ends early after `<( )`, `>( )` or a `case` pattern, so the gate checks the wrong repo. Check: `(cd STALE && diff <(echo a) b; git push)` from a clean repo is denied. Also covers (combined 2026-12-26, Alex approved) Push gate, command reader: a stored value that contains a backtick (MSG='… git push …'; git commit -m "$MSG") is read as a command substitution and denied. Check: that…. Check: that command is allowed when `HEAD` is clean and not denied when `HEAD` is stale only because of the value. Also covers (combined 2026-12-26, Alex approved) Push gate, command reader: a prefix assignment (D=$STALE git status) and for, read, unset set the wrong value for later git -C $D. Check: D=$CLEAN; D=$STALE git status;…. Check: `D=$CLEAN; D=$STALE git status; git -C $D push` is decided by `$CLEAN`. Also covers (combined 2026-12-26, Alex approved) Push gate, command reader: )> and )&> do not close a ( ) subshell, so (cd X && make)>log; git push checks the wrong repo. Check: the same command with a space, ) > log,…. Check: the same command with a space, `) > log`, is decided the same way. Also covers (combined 2026-12-26, Alex approved) Push gate, command reader: a bash -c or eval inner command with a quote in an expanded value raises, and the whole command is allowed. Check: T="don't"; bash -c "echo…. Check: `T="don't"; bash -c "echo $T"; git push` is decided as the stale case. Also covers (combined 2026-12-26, Alex approved) Push gate, command reader: a variable set on the same line as a git -C or cd path (A=/r B=$A/x; git -C $B push) is not resolved. Check: that push is decided by /r/x. Check: that push is decided by `/r/x`. Also covers (combined 2026-12-26, Alex approved) Push gate, environment variables. Check: a test with `git -C $UNSET push` where the variable is set in the gate's environment.
 
 ## Done
+
+- 2026-12-27 17:24 PST, feat/cursor-plugin: added the host-neutral plugin-root fallback to audit, build, link, query, refresh, and validate. Evidence: pytest 4875 passed, 28 skipped, 5 deselected; focused plugin surface, cursor support, and install-sh tests 91 passed; ruff clean; claude plugin validate --strict . passed.
 
 - 2026-12-27 15:34 PST, feat/cursor-plugin: added Cursor manifest, stdio MCP config, and command-hook adapter on the local search, push, and commit gates. Evidence: pytest 4875 passed, 28 skipped, 5 deselected; test_cursor_support.py 13 passed, including on Python 3.9; ruff clean; pyright 0 errors; claude plugin validate --strict . passed.
 
